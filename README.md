@@ -2,6 +2,42 @@
 
 给 Linux 版 Codex Desktop 输入框加一行当前会话统计。点击展开详情和最近 60 秒的速度曲线；窗口变窄时只保留状态灯和速度。无需 Codex++、MCP 或额外常驻服务。
 
+## 给人看的快速说明
+
+### 效果图
+
+![输入框下方的会话监控效果](docs/assets/effect-preview.png)
+
+监控显示在 Codex 输入框下方，不移动原有按钮。图中可见状态灯、`tok/s` 和当前上下文占用；点击监控栏可展开更多详情。
+
+### 安装：直接把下面这段发给 Codex Agent
+
+```text
+请在当前源码仓库根目录安装 Codex Session Monitor：
+1. 先阅读 README.md、docs/ARCHITECTURE_AND_PITFALLS.md 和 docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md。
+2. 从 GitHub Releases 下载与当前项目匹配的安装包和 SHA256SUMS，校验通过后解压。
+3. 执行 `python3 monitor.py check`、`python3 monitor.py prepare`、`python3 monitor.py preview`。
+4. 只在独立副本中验证新建 task、切换 task、连续输出、失焦、窄屏和展开/收起；不要关闭或修改正式 Codex，不要复制正式版凭据。
+5. 副本验证通过后先停下来，等待我明确授权，再执行 `python3 monitor.py install --verified` 实装正式版。
+6. 失败时不要修改 hash 或跳过校验，报告版本、SHA-256、错误和副本路径。
+```
+
+### 更新：Codex 升级后不可用时，直接把下面这段发给 Codex Agent
+
+当前版本使用的 Renderer/RPC/DOM 接口预计短期内不会变化，但它们不是 Codex 官方稳定插件 API。若 Codex 更新后监控不显示、数据不更新或启动异常，不要直接改正式版，发送：
+
+```text
+请使用 $adapt-codex-monitor 适配当前 Codex 新版本：
+1. 先阅读 README.md、docs/ARCHITECTURE_AND_PITFALLS.md、docs/02_DEVELOPMENT_TRACKS_AND_PITFALLS.md、docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md 和 .agents/skills/adapt-codex-monitor/references/baseline.md。
+2. 先只读检查版本、原版 app.asar、RPC 桥、事件字段和 DOM 标识；如果接口发生变化，记录新旧锚点和上下文，不要盲目替换。
+3. 复制最新正式版到独立副本，在副本中重新适配和验证；不要关闭、覆盖或绕过正式版安全校验。
+4. 验证通过后告诉我版本、三个 SHA-256、变化的接口、验证结果和回滚方式；等待我明确授权后再正式实装。
+```
+
+---
+
+## 以下内容主要给 AI / 维护适配使用
+
 **非官方、版本锁定的客户端补丁**。v1.0.0 对应已验证的 v9 实现，仅支持 Linux x86-64、`/usr/lib/chatgpt` 布局、客户端 `26.1111.71025` 的指定原版文件。不要在其他构建上强装。它修改 `resources/app.asar`，不改启动器、不自动结束进程。需要先安装官方客户端。
 
 ## 先读架构与升级边界
