@@ -10,7 +10,10 @@
 
 监控显示在 Codex 输入框下方，不移动原有按钮。图中可见状态灯、`tok/s` 和当前上下文占用；点击监控栏可展开更多详情。
 
-### 安装：直接把下面这段发给 Codex Agent
+### 怎么装（直接项目地址发给你的agent）
+
+项目地址：<https://github.com/Xeladoes/codex-session-monitor.git>
+
 
 ```text
 请在当前源码仓库根目录安装 Codex Session Monitor：
@@ -22,9 +25,9 @@
 6. 失败时不要修改 hash 或跳过校验，报告版本、SHA-256、错误和副本路径。
 ```
 
-### 更新：Codex 升级后不可用时，直接把下面这段发给 Codex Agent
+### 怎么更新（目前使用的接口大概率不会变，如果codex更新时用不了了就让他重新适配）
 
-当前版本使用的 Renderer/RPC/DOM 接口预计短期内不会变化，但它们不是 Codex 官方稳定插件 API。若 Codex 更新后监控不显示、数据不更新或启动异常，不要直接改正式版，发送：
+下面这段发给 Codex Agent：
 
 ```text
 请使用 $adapt-codex-monitor 适配当前 Codex 新版本：
