@@ -4,6 +4,10 @@
 
 **非官方、版本锁定的客户端补丁**。v1.0.0 对应已验证的 v9 实现，仅支持 Linux x86-64、`/usr/lib/chatgpt` 布局、客户端 `26.1111.71025` 的指定原版文件。不要在其他构建上强装。它修改 `resources/app.asar`，不改启动器、不自动结束进程。需要先安装官方客户端。
 
+## 先读架构与升级边界
+
+本项目是版本锁定的官方客户端补丁，不是 Codex 官方插件 API。首次安装或适配官方更新前，必须先阅读 [《架构演进与关键踩坑记录》](docs/ARCHITECTURE_AND_PITFALLS.md)，其中记录了 Codex++、MCP Apps、独立浮窗的取舍，以及当前实际依赖的 Renderer RPC、事件字段、DOM 标识和副本验证流程。
+
 ## 在新机器安装
 
 1. 从本项目 **Releases → v1.0.0 → Assets** 下载 `codex-session-monitor-1.0.0-linux-x64.tar.gz` 和 `SHA256SUMS` 到同一空目录。不要下载 GitHub 自动生成的 Source code 当安装包。运行时只需 Python 3.10+ 标准库、GNU coreutils、sudo 和正常的 Linux 图形桌面。用户目录建议留 4 GB，系统分区另留 1 GB。
