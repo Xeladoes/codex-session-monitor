@@ -1,0 +1,6 @@
+interface:
+  display_name: "适配 Codex 会话监控"
+  short_description: "在隔离副本验证 Linux 会话监控补丁，再按授权安装或恢复"
+  default_prompt: "使用 $adapt-codex-monitor 检查本机版本并在副本中验证，正式写入前停下等我确认。"
+policy:
+  allow_implicit_invocation: false

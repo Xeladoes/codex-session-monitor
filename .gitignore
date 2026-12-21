@@ -1,0 +1,11 @@
+/node_modules/
+/dist/
+/.vscode/
+/dev_logs/
+/staging/
+*.asar*
+*.tar.gz
+__pycache__/
+*.pyc
+*.log
+.env*
