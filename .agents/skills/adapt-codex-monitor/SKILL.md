@@ -5,7 +5,7 @@ description: Use when the user explicitly requests adapting Codex Session Monito
 
 # 适配 Codex 会话监控
 
-只在用户明确要求时执行。以包含 `monitor.py` 和 `package.json` 的源码根目录为工作目录，先读 `README.md`、[架构演进与关键踩坑记录](../../../docs/ARCHITECTURE_AND_PITFALLS.md) 和 [已验收基线](references/baseline.md)。本 Skill 依赖仓库源码，不能只复制本目录。
+只在用户明确要求时执行。以包含 `monitor.py` 和 `package.json` 的源码根目录为工作目录，先读 `README.md`、[文档总览](../../../docs/ARCHITECTURE_AND_PITFALLS.md)、[项目开发线路与关键踩坑](../../../docs/02_DEVELOPMENT_TRACKS_AND_PITFALLS.md)、[当前版本方案与更新指南](../../../docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md) 和 [已验收基线](references/baseline.md)。本 Skill 依赖仓库源码，不能只复制本目录。
 
 1. **只读识别**：执行 `python3 monitor.py check`（未构建时先 `npm ci && npm run build`）。已安装且匹配则不重复改动；原版匹配则走现有流程。未知哈希是停止正式写入的条件，不是改掉校验就能兼容。先确认来自可信官方安装且未经修改，必要时请用户恢复原版。
 2. **先做适配诊断，再改副本**：如果新版本中 RPC 桥、事件名、字段、DOM 标识或脚本加载入口发生变化，先把官方版本、原版哈希、旧/新锚点、代码上下文和失败现象记录到架构文档或独立适配记录，再决定如何修改；不得把锚点变化当作普通字符串替换。确认契约后，

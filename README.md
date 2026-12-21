@@ -6,7 +6,7 @@
 
 ## 先读架构与升级边界
 
-本项目是版本锁定的官方客户端补丁，不是 Codex 官方插件 API。首次安装或适配官方更新前，必须先阅读 [《架构演进与关键踩坑记录》](docs/ARCHITECTURE_AND_PITFALLS.md)，其中记录了 Codex++、MCP Apps、独立浮窗的取舍，以及当前实际依赖的 Renderer RPC、事件字段、DOM 标识和副本验证流程。
+本项目是版本锁定的官方客户端补丁，不是 Codex 官方插件 API。首次接手时按顺序阅读 [文档总览](docs/ARCHITECTURE_AND_PITFALLS.md)、[早期调研与拍板结论](docs/01_RESEARCH_AND_DECISIONS.md)、[开发线路与踩坑](docs/02_DEVELOPMENT_TRACKS_AND_PITFALLS.md) 和 [当前方案与更新指南](docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md)。
 
 ## 在新机器安装
 
