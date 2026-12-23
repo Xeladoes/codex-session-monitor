@@ -8,7 +8,7 @@
  *   renderer bundle    -> window.CodexMonitorBridge / window.__codexMonitorRpc
  */
 import { createNativeMetrics, createMetricStream } from './native-metrics.js';
-import { locate } from './placement.js';
+import { locateAll } from './placement.js';
 import { createFeed } from './host-bridge.js';
 import css from './styles.css';
 
@@ -99,9 +99,21 @@ function watchLocalRpc(onEvent) {
   function check() {
     if (stopped) return;
     clearTimeout(timer);
-    const rpc = globalThis.__codexMonitorRpc;
-    const host = globalThis.__codexMonitorRpcHost;
-    if ((host === undefined || host === 'local') && rpc !== connection?.rpc && typeof rpc?.subscribe === 'function') {
+    const adapter = globalThis.__codexMonitorAdapter;
+    let rpc = null;
+    try {
+      // 外置运行时必须优先使用版本 adapter；只有旧的直接测试入口没有 adapter
+      // 时才使用同样 fail-closed 的本地桥回退，避免绕过 host 过滤。
+      if (typeof adapter?.findBridge === 'function') rpc = adapter.findBridge();
+      else {
+        const candidate = globalThis.__codexMonitorRpc;
+        const host = globalThis.__codexMonitorRpcHost;
+        if ((host === undefined || host === 'local') && typeof candidate?.subscribe === 'function') rpc = candidate;
+      }
+    } catch {
+      rpc = null;
+    }
+    if (rpc !== connection?.rpc && typeof rpc?.subscribe === 'function') {
       detach();
       const slot = connection = { rpc, handle: null };
       const broken = () => { if (connection === slot) detach(); };
@@ -140,15 +152,22 @@ function watchLocalRpc(onEvent) {
 }
 
 // 一个任务一个独立的轮次状态机和数值序列。后台任务没有 DOM、画布或定时器。
-function makeTask(threadId, cache) {
+function makeTask(threadId, cache, stateCache) {
   const stream = createMetricStream(threadId, cache);
-  const task = { stream, snapshot: null };
+  const task = { stream, snapshot: stateCache.get(threadId) };
   const feed = createFeed({
     selectThread() {},
     beginTurn: stream.beginTurn,
     pushStreamSample: stream.push,
     importSnapshot(next) {
-      task.snapshot = next;
+      // 新订阅的首个通知可能只有用量，或这轮只收到一个文字包。只沿用本 task
+      // 的最后有效测量，不把旧 turn 的终态、累计输出或文本带入新一轮。
+      task.snapshot = {
+        ...next,
+        tps: stream.last ?? next.tps ?? task.snapshot?.tps ?? null,
+        ttftMs: next.ttftMs ?? task.snapshot?.ttftMs ?? null,
+      };
+      stateCache.set(threadId, task.snapshot);
       if (next.status === 'completed' || next.status === 'aborted') stream.flush();
     },
     destroy: stream.flush,
@@ -158,26 +177,46 @@ function makeTask(threadId, cache) {
   return task;
 }
 
-function makeMount() {
+function makeMount(slot) {
+  // 只把 host 插入官方真实 composer 的 leading-controls 容器；不创建窗口、surface
+  // 或替代 composer。该容器本身就是“完全访问”所在的原生底部控制行。
   const anchor = document.createElement('codex-session-monitor');
-  anchor.dataset.codexMonitor = 'copy-client';
-  anchor.style.cssText = 'all:initial;position:fixed;height:0;pointer-events:none;z-index:20;display:none';
+  anchor.dataset.codexMonitor = 'runtime';
+  anchor.style.cssText = 'all:initial;display:block;position:absolute;left:0;top:0;width:0;flex:none;min-width:0;height:0;pointer-events:none;z-index:auto';
   const shadow = anchor.attachShadow({ mode: 'open' });
   const style = document.createElement('style');
   style.textContent = css
     .replaceAll(":root[data-theme='light']", ':host([data-theme="light"])')
     .replaceAll(':root', ':host') + `
+      :host { display:block; position:relative; flex:1 1 0; min-width:0; height:0; }
+      .metrics-mount { position:relative; width:100%; height:0; min-width:0; }
       .native-metrics { pointer-events: auto; }
       .metrics-details { position: fixed; inset: auto; margin: 0; left: var(--panel-left); bottom: var(--panel-bottom); width: var(--panel-width); max-height: var(--panel-height); color: inherit; pointer-events: auto; }
       .metrics-details::backdrop { pointer-events: none; background: transparent; }
     `;
   const mount = document.createElement('div');
+  mount.className = 'metrics-mount';
   shadow.append(style, mount);
-  document.body.append(anchor);
+  const parent = slot.leading;
+  if (!(parent instanceof HTMLElement) || !parent.isConnected) return { anchor, mount };
+  const permission = slot.permission;
+  if (permission?.parentElement === parent) parent.insertBefore(anchor, permission.nextSibling);
+  else parent.append(anchor);
+  positionMount(anchor, slot);
   return { anchor, mount };
 }
 
-// 仅在切换、完成或退出时保存三个数，不写消息、分词结果或事件时间线。
+// 监控节点脱离 flex 流，只覆盖官方 leading-controls 后面的既有空白区。
+// 这样不会让模型选择、发送等原有控件发生任何布局位移；slot.width 由
+// placement.js 根据下一个真实控件实时计算，窗口变窄时自然收缩。
+function positionMount(anchor, slot) {
+  const origin = anchor.offsetParent?.getBoundingClientRect?.() ?? slot.composer.getBoundingClientRect();
+  anchor.style.left = `${Math.max(0, slot.left - origin.left)}px`;
+  anchor.style.top = `${slot.centerY - origin.top}px`;
+  anchor.style.width = `${Math.max(0, slot.width)}px`;
+}
+
+// 切换、完成或退出时按 task 保存速度与最近 300 秒的数值样本，不存消息文本。
 function makeSpeedCache() {
   const fallback = new Map();
   const key = id => `codex-monitor:speed:v1:${id}`;
@@ -189,7 +228,10 @@ function makeSpeedCache() {
         if (Number.isFinite(data?.last) && data.last > 0 &&
             Number.isSafeInteger(data.tokens) && data.tokens > 0 &&
             Number.isSafeInteger(data.ms) && data.ms > 0) {
-          return { last: data.last, tokens: data.tokens, ms: data.ms };
+          return {
+            last: data.last, tokens: data.tokens, ms: data.ms,
+            samples: Array.isArray(data.samples) ? data.samples.slice(-8192) : [],
+          };
         }
       } catch { /* 存储受限或记录损坏时从当前会话重新采样。 */ }
       return null;
@@ -206,23 +248,65 @@ function makeSpeedCache() {
   };
 }
 
+function makeTaskStateCache() {
+  const fallback = new Map();
+  const key = id => `codex-monitor:state:v2:${id}`;
+  return {
+    get(id) {
+      if (fallback.has(id)) return { ...fallback.get(id) };
+      try {
+        const data = JSON.parse(localStorage.getItem(key(id)));
+        return data && data.threadId === id ? data : null;
+      } catch { return null; }
+    },
+    set(id, snapshot) {
+      if (!snapshot || snapshot.threadId !== id) return;
+      const data = {
+        threadId: id, turnId: snapshot.turnId, status: snapshot.status,
+        ttftMs: snapshot.ttftMs, outputTokens: snapshot.outputTokens,
+        threadOutputTokens: snapshot.threadOutputTokens, sessionTokens: snapshot.sessionTokens,
+        contextTokens: snapshot.contextTokens, contextWindow: snapshot.contextWindow,
+        tps: snapshot.tps, cost: snapshot.cost, estimatedSpeed: snapshot.estimatedSpeed,
+      };
+      try { localStorage.setItem(key(id), JSON.stringify(data)); fallback.delete(id); }
+      catch { fallback.set(id, data); }
+    },
+  };
+}
+
 function start() {
   if (globalThis.__codexMonitorStarted) return;
   globalThis.__codexMonitorStarted = true;
-  const { anchor, mount } = makeMount();
-  const ui = createNativeMetrics({ mount, topLayer: true });
   const cache = makeSpeedCache();
+  const stateCache = makeTaskStateCache();
   const tasks = new Map();
-  let activeThread = null;
-  let needsRefresh = false;
+  const views = new Map();
   let frame = 0;
   let destroyed = false;
   let observed = [];
+  const missingSince = new Map();
+  let recoveryTimer = 0;
   const resize = new ResizeObserver(schedule);
   const mutations = new MutationObserver(schedule);
 
   function schedule() {
     if (!frame && !destroyed) frame = requestAnimationFrame(sync);
+  }
+
+  function createView(composer, slot) {
+    const {anchor, mount} = makeMount(slot);
+    const ui = createNativeMetrics({mount, topLayer: true});
+    const view = {composer, anchor, ui, threadId: null};
+    views.set(composer, view);
+    return view;
+  }
+
+  function destroyView(view) {
+    view.ui.setExpanded(false);
+    view.ui.destroy();
+    view.anchor.remove();
+    views.delete(view.composer);
+    missingSince.delete(view.composer);
   }
 
   function taskFor(id) {
@@ -232,81 +316,111 @@ function start() {
       // 优先淘汰最久未使用的已结束任务；异常大量未结束任务也不能无限占用内存。
       let victim;
       for (const [key, old] of tasks) {
-        if (key === activeThread) continue;
         victim ??= key;
         if (old.snapshot?.status !== 'running') { victim = key; break; }
       }
       tasks.get(victim).destroy();
       tasks.delete(victim);
     }
-    task ??= makeTask(id, cache);
+    task ??= makeTask(id, cache, stateCache);
     tasks.set(id, task);
     return task;
   }
 
-  function present(task) {
-    ui.presentTask(activeThread, task.snapshot, task.stream);
-    needsRefresh = false;
+  function present(view, threadId, task) {
+    view.threadId = threadId;
+    view.ui.presentTask(threadId, task.snapshot, task.stream);
   }
+
   function flushAll() { for (const task of tasks.values()) task.stream.flush(); }
+
   const rpc = watchLocalRpc(event => {
     const id = event.params.threadId;
     const task = taskFor(id);
-    if (!task.notify(event) || id !== activeThread) return;
-    if (document.hidden) needsRefresh = true;
-    else present(task);
+    if (!task.notify(event) || document.hidden) return;
+    for (const view of views.values()) {
+      if (view.threadId === id) present(view, id, task);
+    }
   });
 
   function sync() {
     frame = 0;
     if (destroyed || document.hidden) return;
-    const found = locate(document, {requireFocus: false});
-    const threadId = validThreadId(found?.threadId);
-    if (threadId !== activeThread) {
-      tasks.get(activeThread)?.stream.flush();
-      activeThread = threadId;
-      if (threadId) present(taskFor(threadId));
-      else ui.selectThread('');
-    } else if (threadId && needsRefresh) present(tasks.get(threadId));
-    const controls = found ? [found.composer, found.permission, ...found.composer.querySelectorAll('button,[role="button"]')] : [];
-    if (controls.length !== observed.length || controls.some((el, index) => el !== observed[index])) {
+    const found = locateAll(document, {requireFocus: false});
+    const current = new Set();
+    const controls = [];
+
+    for (const slot of found) {
+      const threadId = validThreadId(slot.threadId);
+      if (!threadId) continue;
+      const view = views.get(slot.composer) ?? createView(slot.composer, slot);
+      const task = taskFor(threadId);
+      current.add(slot.composer);
+      present(view, threadId, task);
+      controls.push(slot.composer, slot.permission, ...slot.composer.querySelectorAll('button,[role="button"]'));
+
+      positionMount(view.anchor, slot);
+      const box = slot.composer.getBoundingClientRect();
+      const theme = document.documentElement.matches('.dark,[data-theme="dark"]') ||
+        slot.composer.querySelector('[data-composer-dark="true"]') ? 'dark' : 'light';
+      view.anchor.dataset.theme = theme;
+      // 详情仍使用原生 popover 顶层，避免展开时改变 Codex composer 高度；
+      // 这些变量只用于详情面板几何，不用于定位精简条。
+      const gap = 8;
+      const left = Math.max(gap, box.left);
+      const right = Math.min(document.documentElement.clientWidth - gap, box.right);
+      const panelWidth = Math.min(420, Math.max(220, right - left));
+      const barBox = view.anchor.getBoundingClientRect();
+      const panelLeft = Math.max(left, Math.min(barBox.left, right - panelWidth));
+      const panelBottom = (box.top >= 120 ? box.top : slot.centerY - 13) - gap;
+      view.anchor.style.setProperty('--panel-width', `${panelWidth}px`);
+      view.anchor.style.setProperty('--panel-height', `${Math.max(0, panelBottom - gap)}px`);
+      view.anchor.style.setProperty('--panel-left', `${panelLeft}px`);
+      view.anchor.style.setProperty('--panel-bottom', `${window.innerHeight - panelBottom}px`);
+    }
+
+    // React/route transitions can detach a composer for one or two frames. Do not
+    // destroy a live host merely because one placement pass saw no slot: keep it
+    // for a short, bounded recovery window and re-run placement. A composer that
+    // is actually disconnected (for example, closing the subagent) is removed
+    // immediately; a still-connected but temporarily unlocatable composer is
+    // removed only after the grace period.
+    const now = performance.now();
+    let needsRecovery = false;
+    for (const view of [...views.values()]) {
+      if (current.has(view.composer)) {
+        missingSince.delete(view.composer);
+        continue;
+      }
+      if (!view.composer.isConnected || view.composer.getAttribute('data-composer-placement') !== 'thread') {
+        destroyView(view);
+        continue;
+      }
+      const since = missingSince.get(view.composer) ?? now;
+      missingSince.set(view.composer, since);
+      if (now - since >= 500) destroyView(view);
+      else needsRecovery = true;
+    }
+    if (needsRecovery && !recoveryTimer) {
+      recoveryTimer = setTimeout(() => {
+        recoveryTimer = 0;
+        schedule();
+      }, 120);
+    }
+
+    const uniqueControls = [...new Set(controls)];
+    if (uniqueControls.length !== observed.length || uniqueControls.some((el, index) => el !== observed[index])) {
       resize.disconnect();
-      observed = controls;
-      controls.forEach((el) => resize.observe(el));
+      observed = uniqueControls;
+      observed.forEach(el => resize.observe(el));
     }
-    if (!found || !threadId) {
-      ui.setExpanded(false);
-      anchor.style.display = 'none';
-      return;
-    }
-    const box = found.composer.getBoundingClientRect();
-    const permission = found.permission.getBoundingClientRect();
-    const width = Math.max(0, Math.min(found.width, box.width - permission.right + box.left - 8));
-    const theme = document.documentElement.matches('.dark,[data-theme="dark"]') ||
-      found.composer.querySelector('[data-composer-dark="true"]') ? 'dark' : 'light';
-    anchor.dataset.theme = theme;
-    Object.assign(anchor.style, {
-      left: `${found.left}px`,
-      top: `${found.centerY}px`,
-      width: `${Math.max(64, width)}px`,
-      display: 'block',
-    });
-    // 顶层 popover 直接使用视口坐标。优先贴齐状态灯，空间不足才向左移。
-    const gap = 8;
-    const left = Math.max(gap, box.left);
-    const right = Math.min(document.documentElement.clientWidth - gap, box.right);
-    const panelWidth = Math.min(420, right - left);
-    const panelLeft = Math.max(left, Math.min(found.left, right - panelWidth));
-    // 超高输入框占满视口时退到精简栏上方，避免详情无处展开。
-    const panelBottom = (box.top >= 120 ? box.top : found.centerY - 13) - gap;
-    anchor.style.setProperty('--panel-width', `${panelWidth}px`);
-    anchor.style.setProperty('--panel-height', `${Math.max(0, panelBottom - gap)}px`);
-    anchor.style.setProperty('--panel-left', `${panelLeft}px`);
-    anchor.style.setProperty('--panel-bottom', `${window.innerHeight - panelBottom}px`);
   }
 
   function outside(event) {
-    if (!event.composedPath().includes(anchor)) ui.setExpanded(false);
+    const path = event.composedPath();
+    for (const view of views.values()) {
+      if (!path.includes(view.anchor)) view.ui.setExpanded(false);
+    }
   }
   function hidden() {
     if (document.hidden) flushAll();
@@ -345,13 +459,23 @@ function start() {
       mutations.disconnect();
       resize.disconnect();
       cancelAnimationFrame(frame);
+      clearTimeout(recoveryTimer);
+      recoveryTimer = 0;
       for (const task of tasks.values()) task.destroy();
       tasks.clear();
-      ui.destroy();
-      anchor.remove();
+      for (const view of [...views.values()]) destroyView(view);
+      views.clear();
       delete globalThis.CodexMonitorBridge;
     },
-    getState: () => ({ ...ui.getState(), subscribed: rpc.subscribed() }),
+    // 保留单输入框时的旧字段；多输入框时额外返回每个可见 task 的状态。
+    getState: () => {
+      const states = [...views.values()].map(view => view.ui.getState());
+      const first = states[0] ?? {
+        selectedThreadId: '', snapshot: null, tps: null, averageTps: null,
+        detailMounted: false, detailBuildCount: 0, streamSampleCount: 0,
+      };
+      return {...first, visibleTaskCount: states.length, states, subscribed: rpc.subscribed()};
+    },
   };
   schedule();
 }

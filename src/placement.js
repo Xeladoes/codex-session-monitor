@@ -1,5 +1,6 @@
-/* 只读定位前台 Codex 会话和权限按钮右侧的空白区。用法：const slot = locate(document)。
- * 返回视口 CSS px，适用于高 26px 的 fixed 精简栏。调用方在返回 null 时立即隐藏并清空旧绑定。 */
+/* 只读定位前台 Codex 会话和权限按钮右侧的空白区。用法：const slots = locateAll(document)。
+ * 返回视口 CSS px，适用于高 26px 的 fixed 精简栏。调用方在返回空数组时立即隐藏并清空旧绑定。
+ * 一个 renderer 可能同时有主会话和 subagent 会话，每个输入框独立返回一个 slot。 */
 const ROOT = '[data-codex-composer-root]';
 const CONVERSATION = 'data-above-composer-conversation-id';
 const ROW = 'data-app-action-sidebar-thread-';
@@ -25,7 +26,7 @@ function visible(element, viewport, obstacle = false) {
     r.left < viewport.width && r.top < viewport.height;
 }
 
-function currentThread(document, composer, viewport) {
+function currentThread(document, composer, viewport, {allowConcurrent = false} = {}) {
   // 26.1111.71025 的 portal 有 empty:hidden。只判断其所属输入框的可见性。
   // 新建/云端可渲染无 ID 的 portal，不能用切换前遗留的 active 行补全。
   let id = null;
@@ -36,9 +37,13 @@ function currentThread(document, composer, viewport) {
     id = candidate;
   }
 
-  // kind=local 也可能指 SSH 主机。折叠的侧栏不能作兜底，但已知的远端身份仍须排除。
+  // 同一 renderer 可能同时显示主会话和 subagent。此时 portal ID 是每个输入框
+  // 自己的可靠身份，不能再让主会话的 active 侧栏行否决 subagent。
+  // 单输入框时保留旧的 active 行一致性校验，避免身份来源冲突时误绑旧任务。
   let active = null;
-  const rows = `[${ROW}active="true"]` + (id ? `,[${ROW}id="${id}" i],[${ROW}id="local:${id}" i]` : '');
+  const rows = allowConcurrent && id
+    ? `[${ROW}id="${id}" i],[${ROW}id="local:${id}" i]`
+    : `[${ROW}active="true"]` + (id ? `,[${ROW}id="${id}" i],[${ROW}id="local:${id}" i]` : '');
   for (const row of document.querySelectorAll(rows)) {
     // 非 active 行只用于排除同 ID 的远端主机，绝不作为当前会话来源。
     if (row.getAttribute(`${ROW}kind`) !== 'local' || row.getAttribute(`${ROW}host-id`) !== 'local') return null;
@@ -59,36 +64,54 @@ function currentThread(document, composer, viewport) {
 }
 
 function permissionButton(controls) {
-  // 语义标记在图标模式下仍可用。旧版只按完整按钮标签匹配，避免误选包含文本的布局容器。
+  // 先在全部 leading controls 中确认权限语义，再判断可见性；隐藏/歧义时
+  // 不能退化到别的按钮，否则监控条可能覆盖原有控件或绑错位置。
   const marked = controls.filter(el => el.getAttribute(NAV) === 'permissions');
-  if (marked.length) return marked.length === 1 ? marked[0] : null;
-  const candidates = controls.filter(el => el.matches(BUTTON) &&
-    [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title')].some(text =>
-      /^(完全访问|完全存取|始终允许|full access|always allow|ask for approval|approve for me)$/i.test(text?.trim())));
-  return candidates.length === 1 ? candidates[0] : null;
+  if (marked.length > 1) return {ambiguous: true, element: null};
+  if (marked.length === 1) return {ambiguous: false, element: marked[0]};
+  const texts = el => [el.innerText, el.getAttribute('aria-label'), el.getAttribute('title')]
+    .map(text => text?.trim()).filter(Boolean);
+  const candidates = controls.filter(el => el.matches(BUTTON) && texts(el).some(text =>
+    /^(完全访问|完全存取|始终允许|full access|always allow|ask for approval|approve for me)$/i.test(text)));
+  if (candidates.length > 1) return {ambiguous: true, element: null};
+  if (candidates.length === 1) return {ambiguous: false, element: candidates[0]};
+  // 存在权限相关但非标准文案时宁可不挂载，也不能把它误当成“添加文件”按钮。
+  const permissionLike = controls.filter(el => el.matches(BUTTON) && texts(el).some(text =>
+    /(访问|存取|允许|权限|access|approval|approve|allow)/i.test(text)));
+  if (permissionLike.length) return {ambiguous: true, element: null};
+  return {ambiguous: false, element: null};
 }
 
-/** 仅返回本次同步读取的结果。无缓存、DOM 写入、监听器或跨窗口共享状态。 */
-export function locate(document, { requireFocus = true } = {}) {
-  const view = document?.defaultView;
-  if (!view || document.hidden || (requireFocus && !document.hasFocus()) || view.top !== view) return null;
-  const viewport = {
-    width: Math.min(view.innerWidth, document.documentElement.clientWidth || view.innerWidth),
-    height: Math.min(view.innerHeight, document.documentElement.clientHeight || view.innerHeight),
-  };
-  const roots = [...document.querySelectorAll(ROOT)].filter(el => visible(el, viewport));
-  const [composer] = roots;
-  if (roots.length !== 1 || composer.getAttribute('data-composer-placement') !== 'thread') return null;
-  const threadId = currentThread(document, composer, viewport);
+function locateComposer(document, composer, viewport, options = {}) {
+  if (composer.getAttribute('data-composer-placement') !== 'thread') return null;
+  const threadId = currentThread(document, composer, viewport, options);
   if (!threadId) return null;
 
+  const leading = [...composer.querySelectorAll('[data-composer-leading-controls]')]
+    .find(el => {
+      if (el.closest(ROOT) !== composer) return false;
+      // 26.1212.42035 renders this official control row as `display: contents`,
+      // so the container itself has a zero rect even though its native buttons
+      // are visible. Accept that official container only when a visible control
+      // is present; never fall back to an arbitrary composer ancestor.
+      if (visible(el, viewport, true)) return true;
+      return getComputedStyle(el).display === 'contents' &&
+        [...el.querySelectorAll(BUTTON)].some(button =>
+          button.closest(ROOT) === composer && visible(button, viewport, true));
+    }) ?? null;
+  if (!leading) return null;
   const controls = [...composer.querySelectorAll(CONTROLS)].filter(el =>
     el.closest(ROOT) === composer && visible(el, viewport, true));
-  const permission = permissionButton(controls.filter(el => visible(el, viewport)));
+  const leadingControls = controls.filter(el => leading.contains(el));
+  const permissionResult = permissionButton(leadingControls);
+  if (permissionResult.ambiguous) return null;
+  const semanticPermission = permissionResult.element;
+  if (semanticPermission && !visible(semanticPermission, viewport)) return null;
+  const permission = semanticPermission;
   // 某些版本/权限状态不渲染“完全访问”按钮，但输入区底部仍有稳定的左侧控件。
-  // 以“添加文件和更多”作为仅用于几何定位的锚点，不移动或包裹任何原有控件。
-  const leading = composer.querySelectorAll('[data-composer-leading-controls]')[0] ?? null;
-  const fallback = [...(leading?.querySelectorAll(BUTTON) ?? [])]
+  // 以“添加文件和更多”作为仅用于几何定位的锚点；调用方会把监控节点
+  // 挂入同一个官方 leading-controls 容器，不改变任何原有控件的位置。
+  const fallback = [...(leading.querySelectorAll(BUTTON) ?? [])]
     .filter(el => el.closest(ROOT) === composer && visible(el, viewport));
   const anchorElement = permission ??
     fallback.find(el => el.getAttribute(NAV) === 'add-context') ?? fallback[0] ?? null;
@@ -109,6 +132,27 @@ export function locate(document, { requireFocus = true } = {}) {
     }
   }
   const width = Math.floor(right - GAP - left);
-  if (!(width >= 64) || !Number.isFinite(centerY)) return null;
-  return {threadId, composer, permission: anchorElement, left, centerY, width};
+  // 52px 是状态灯 + `— tok/s` 的最小可读宽度；再窄才隐藏整条。
+  if (!(width >= 52) || !Number.isFinite(centerY)) return null;
+  return {threadId, composer, leading, permission: anchorElement, left, centerY, width};
+}
+
+/** 只读返回当前 renderer 内所有可见的本地 thread 输入框。 */
+export function locateAll(document, { requireFocus = true } = {}) {
+  const view = document?.defaultView;
+  if (!view || document.hidden || (requireFocus && !document.hasFocus()) || view.top !== view) return [];
+  const viewport = {
+    width: Math.min(view.innerWidth, document.documentElement.clientWidth || view.innerWidth),
+    height: Math.min(view.innerHeight, document.documentElement.clientHeight || view.innerHeight),
+  };
+  const roots = [...document.querySelectorAll(ROOT)].filter(el => visible(el, viewport));
+  const allowConcurrent = roots.length > 1;
+  return roots
+    .map(composer => locateComposer(document, composer, viewport, {allowConcurrent}))
+    .filter(Boolean);
+}
+
+/** 兼容单输入框调用方；多输入框时返回文档顺序中的第一个有效 slot。 */
+export function locate(document, options = {}) {
+  return locateAll(document, options)[0] ?? null;
 }

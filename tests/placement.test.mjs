@@ -2,7 +2,7 @@
  * 从项目根运行 node --test tests/placement.test.mjs */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {locate} from '../src/placement.js';
+import {locate, locateAll} from '../src/placement.js';
 
 const A = '01234567-89ab-7cde-8000-000000000001';
 const B = '01234567-89ab-7cde-8000-000000000002';
@@ -48,21 +48,22 @@ function fixture() {
   const root = element(doc, ROOT, [50, 400, 800, 180]);
   const marker = element(root, {[ID]: A, 'data-above-composer-portal': 'true'});
   marker.invisible = true;
-  const permission = element(root, {}, [80, 530, 100, 24], 'button');
+  const leading = element(root, {'data-composer-leading-controls': 'true'}, [70, 520, 500, 40]);
+  const permission = element(leading, {}, [80, 530, 100, 24], 'button');
   permission.innerText = '完全访问';
-  const model = element(root, {}, [550, 530, 80, 24], 'button');
+  const model = element(leading, {}, [550, 530, 80, 24], 'button');
   const row = (id = A) => element(doc, {
     [`${ROW}active`]: 'true', [`${ROW}kind`]: 'local', [`${ROW}host-id`]: 'local', [`${ROW}id`]: id,
   }, [5, 10, 120, 30]);
-  return {doc, root, marker, permission, model, row};
+  return {doc, root, marker, leading, permission, model, row};
 }
 
 test('空隐藏 portal 可提供 ID，所选会话和外部 portal 不参与定位', () => {
-  const {doc, root, permission, row} = fixture();
+  const {doc, root, leading, permission, row} = fixture();
   Object.assign(row(B).attrs, {[`${ROW}active`]: 'false', [`${ROW}selected`]: 'true'});
   element(doc, {[ID]: B});
   const before = JSON.stringify(root);
-  assert.deepEqual(locate(doc), {threadId: A, composer: root, permission, left: 186, centerY: 542, width: 358});
+  assert.deepEqual(locate(doc), {threadId: A, composer: root, leading, permission, left: 186, centerY: 542, width: 358});
   assert.equal(JSON.stringify(root), before);
 });
 
@@ -139,12 +140,17 @@ test('同一输入框允许多个一致的 ID，任一冲突均隐藏', () => {
   assert.equal(locate(doc), null);
 });
 
-test('多个可见输入框、首页、未确定页面和后台窗口均隐藏', () => {
+test('主会话和 subagent 输入框同时可定位，首页和后台窗口隐藏', () => {
   const {doc, root} = fixture();
-  const other = element(doc, ROOT, root.rect);
+  const other = element(doc, ROOT, [450, 400, 400, 180]);
   element(other, {[ID]: B});
-  assert.equal(locate(doc), null);
+  const otherLeading = element(other, {'data-composer-leading-controls': 'true'}, [470, 520, 350, 40]);
+  const otherPermission = element(otherLeading, {}, [480, 530, 100, 24], 'button');
+  otherPermission.innerText = '完全访问';
+  assert.deepEqual(locateAll(doc).map(slot => slot.threadId), [A, B]);
+  assert.equal(locate(doc).threadId, A);
   other.invisible = true;
+  assert.deepEqual(locateAll(doc).map(slot => slot.threadId), [A]);
   assert.equal(locate(doc).threadId, A);
   for (const placement of ['home', 'panel', undefined]) {
     root.attrs['data-composer-placement'] = placement;
@@ -159,13 +165,23 @@ test('多个可见输入框、首页、未确定页面和后台窗口均隐藏',
   assert.equal(locate(doc), null);
   doc.hidden = false;
   doc.defaultView.top = {};
-  assert.equal(locate(doc), null);
+  assert.deepEqual(locateAll(doc), []);
+});
+
+test('subagent 的 portal ID 不被主会话 active 侧栏行否决', () => {
+  const {doc, root} = fixture();
+  const other = element(doc, ROOT, [450, 400, 400, 180]);
+  element(other, {[ID]: B});
+  const otherLeading = element(other, {'data-composer-leading-controls': 'true'}, [470, 520, 350, 40]);
+  const otherPermission = element(otherLeading, {}, [480, 530, 100, 24], 'button');
+  otherPermission.innerText = '完全访问';
+  assert.deepEqual(locateAll(doc).map(slot => slot.threadId), [A, B]);
+  assert.deepEqual(locateAll(doc).map(slot => slot.composer), [root, other]);
 });
 
 test('无完全访问按钮时锚定左侧添加控件，不改变原控件位置', () => {
-  const {doc, root, permission, model} = fixture();
+  const {doc, root, leading, permission, model} = fixture();
   permission.invisible = true;
-  const leading = element(root, {'data-composer-leading-controls': 'true'}, [80, 530, 28, 24]);
   const add = element(leading, {[NAV]: 'add-context'}, [80, 530, 28, 24], 'button');
   const found = locate(doc);
   assert.equal(found.permission, add);
@@ -206,11 +222,11 @@ test('按几何位置找最近控件，排除其他行和不可见控件，拒�
   assert.equal(locate(doc), null);
 });
 
-test('64px 恰好显示，亚像素不足时隐藏，横向不越过窗口、滚动条或输入框', () => {
+test('52px 可显示最小状态条，亚像素不足时隐藏，横向不越过窗口、滚动条或输入框', () => {
   const {doc, model, root, permission} = fixture();
-  model.rect[0] = 256;
-  assert.equal(locate(doc).width, 64);
-  model.rect[0] = 255.99;
+  model.rect[0] = 244;
+  assert.equal(locate(doc).width, 52);
+  model.rect[0] = 243.99;
   assert.equal(locate(doc), null);
   model.invisible = true;
   root.rect[2] = 250;
@@ -220,7 +236,7 @@ test('64px 恰好显示，亚像素不足时隐藏，横向不越过窗口、滚
   doc.defaultView.innerWidth = 256;
   assert.equal(locate(doc).width, 64);
   permission.rect[0] += 0.01;
-  assert.equal(locate(doc), null);
+  assert.equal(locate(doc).width, 63);
 });
 
 test('26px 高的精简栏不能越出上下屏幕或输入框', () => {

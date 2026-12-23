@@ -1,13 +1,18 @@
 {
   "name": "codex-session-monitor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "esbuild src/standalone_renderer.js --bundle --loader:.css=text --format=iife --target=chrome120 --minify --outfile=dist/codex-session-monitor.js",
-    "test": "npm run build && node --test tests/placement.test.mjs && node tests/panel-position.cjs && node tests/background.cjs && python3 -m unittest discover -s tests",
+    "test": "npm run build && node --test tests/placement.test.mjs && node tests/panel-position.cjs && node tests/multi-composer.cjs && node tests/compact-layout.cjs && node tests/background.cjs && node tests/ttft.cjs && python3 -m unittest discover -s tests && node --test tests/runtime-adapter.test.mjs && node --test tests/cdp-agent.test.mjs && node runtime/verify-lifecycle.mjs",
     "package": "npm run build && python3 package_release.py"
   },
-  "dependencies": {"js-tiktoken": "1.0.21"},
-  "devDependencies": {"esbuild": "0.25.12", "playwright-core": "1.50.1"}
+  "dependencies": {
+    "js-tiktoken": "1.0.21"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "playwright-core": "1.50.1"
+  }
 }

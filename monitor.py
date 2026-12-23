@@ -2,7 +2,7 @@
 """功能：检查版本、准备客户端副本、隔离预览、实装与恢复。
 使用：python3 monitor.py check；其他命令见 --help。不要使用 sudo 启动整个脚本。
 输入：/usr/lib/chatgpt/resources/app.asar 和 dist/codex-session-monitor.js。
-输出：用户数据目录下的原版备份和副本；仅 install / rollback / uninstall 替换正式文件。
+输出：用户数据目录下的备份和副本；仅 install / rollback / uninstall / restore-v9 替换正式文件。
 """
 from __future__ import annotations
 
@@ -20,6 +20,10 @@ ROOT = Path('/usr/lib/chatgpt')
 BUNDLE = Path(__file__).resolve().parent / 'dist/codex-session-monitor.js'
 STATE = Path.home() / '.local/share/codex-session-monitor' / asar.LOCKED_VERSION
 ORIGINAL, PATCHED = asar.LOCKED_SHA256, asar.PATCHED_SHA256
+V9 = '505838e569ab512ca69ed095d98f7623464d0bf58cc628ea43210f68024bcd46'
+V9_ORIGINAL = (Path(__file__).resolve().parent.parent / 'codex-monitor/copy-client/staging'
+               / '26.1111.71025-b5d8ab465870/formal-app.asar.backup-20261221')
+CANDIDATE = 'patched-v12.asar'
 
 
 def require_hash(file, digest):
@@ -32,24 +36,42 @@ def status(target):
         raise asar.PatchError(f'正式文件不存在或是链接：{target}')
     digest = asar.sha256_file(target)
     print(f'app.asar SHA-256: {digest}')
-    if digest not in (ORIGINAL, PATCHED):
+    labels = {ORIGINAL: '官方原版', V9: '已安装监控 v9，可升级到 v12', PATCHED: '已安装监控 v12'}
+    if digest not in labels:
         raise asar.PatchError('不是已适配的官方原版或监控版。请先适配，不要覆盖。')
-    print(asar.LOCKED_VERSION, '已安装监控' if digest == PATCHED else '官方原版')
+    print(asar.LOCKED_VERSION, labels[digest])
     return digest
 
 
-def prepare(target, state):
-    require_hash(target, ORIGINAL)
+def install_source(target):
+    before = status(target)
+    if before == PATCHED:
+        raise asar.PatchError('已经安装监控 v12，无需重复实装。')
+    return before
+
+
+def backup_once(source, destination, digest, work):
+    if not destination.exists():
+        require_hash(source, digest)
+        copied = work / destination.name
+        shutil.copyfile(source, copied)
+        require_hash(copied, digest)
+        os.link(copied, destination)
+    require_hash(destination, digest)
+
+
+def prepare(target, state, original_backup=None):
+    before = install_source(target)
     require_hash(BUNDLE, asar.BUNDLE_SHA256)
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    original, candidate = state / 'original.asar', state / 'patched.asar'
+    original, candidate = state / 'original.asar', state / CANDIDATE
     with tempfile.TemporaryDirectory(dir=state) as work:
-        if not original.exists():
-            copied = Path(work) / 'original.asar'
-            shutil.copyfile(target, copied)
-            require_hash(copied, ORIGINAL)
-            os.link(copied, original)
-        require_hash(original, ORIGINAL)
+        source = target if before == ORIGINAL else (original_backup or V9_ORIGINAL)
+        if before == V9 and not original.exists() and not source.is_file():
+            raise asar.PatchError('升级 v9 需要同构建的官方原版备份。请运行 python3 monitor.py prepare --original /路径/原版.asar')
+        backup_once(source, original, ORIGINAL, Path(work))
+        if before == V9:
+            backup_once(target, state / 'previous-v9.asar', V9, Path(work))
         if not candidate.exists():
             output = Path(work) / 'candidate.asar'
             asar.build_patched_asar(original, output, BUNDLE)
@@ -60,8 +82,8 @@ def prepare(target, state):
 
 
 def preview(root, state):
-    require_hash(root / 'resources/app.asar', ORIGINAL)
-    candidate = state / 'patched.asar'
+    install_source(root / 'resources/app.asar')
+    candidate = state / CANDIDATE
     require_hash(candidate, PATCHED)
     # 每次创建独立的可执行文件和用户目录。只链接只读资源，不触碰主程序实例。
     work = Path(tempfile.mkdtemp(prefix='preview-', dir=state))
@@ -123,9 +145,18 @@ def replace(target, source, before, after):
     print('已替换并校验。请用原图标启动。')
 
 
+def install(target, state):
+    before = install_source(target)
+    require_hash(state / 'original.asar', ORIGINAL)
+    if before == V9:
+        require_hash(state / 'previous-v9.asar', V9)
+    replace(target, state / CANDIDATE, before, PATCHED)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['check', 'prepare', 'preview', 'install', 'rollback', 'uninstall'])
+    parser.add_argument('action', choices=['check', 'prepare', 'preview', 'install', 'rollback', 'uninstall', 'restore-v9'])
+    parser.add_argument('--original', type=Path, help='从 v9 升级时供 prepare 读取的官方原版 ASAR 备份')
     parser.add_argument('--verified', action='store_true', help='确认已经在副本完成验收')
     args = parser.parse_args()
     if os.geteuid() == 0:
@@ -136,14 +167,15 @@ def main():
         require_hash(BUNDLE, asar.BUNDLE_SHA256)
         print('插件校验通过；状态目录：', STATE)
     elif args.action == 'prepare':
-        prepare(target, STATE)
+        prepare(target, STATE, args.original)
     elif args.action == 'preview':
         preview(ROOT, STATE)
     elif args.action == 'install':
         if not args.verified:
             parser.error('必须先在副本验证，通过后才可指定 --verified。')
-        require_hash(STATE / 'original.asar', ORIGINAL)
-        replace(target, STATE / 'patched.asar', ORIGINAL, PATCHED)
+        install(target, STATE)
+    elif args.action == 'restore-v9':
+        replace(target, STATE / 'previous-v9.asar', PATCHED, V9)
     else:
         replace(target, STATE / 'original.asar', PATCHED, ORIGINAL)
 

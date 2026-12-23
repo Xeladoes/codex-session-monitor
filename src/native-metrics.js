@@ -9,7 +9,7 @@
 const STATUS_VALUES = new Set(['running', 'completed', 'aborted', 'unknown']);
 const STATUS_LABELS = { running: '运行中', completed: '已完成', aborted: '已中止', unknown: '未知' };
 const SAMPLE_WINDOW_MS = 2000;
-const CURVE_WINDOW_MS = 60_000;
+const CURVE_WINDOW_MS = 300_000;
 
 
 function cleanString(value, fallback = '') {
@@ -105,21 +105,25 @@ function makeDetailCell(label, value) {
 
 // 每个任务一份纯数值状态，独立于焦点、动画帧和界面挂载；首包不计入接收时长。
 export function createMetricStream(threadId, cache) {
-  const samples = [];
-  let speed = (threadId && cache?.get(threadId)) || { last: null, tokens: 0, ms: 0 };
+  const cached = threadId && cache?.get(threadId);
+  const samples = Array.isArray(cached?.samples) ? cached.samples
+    .filter(sample => sample && sample.threadId === threadId && Number.isFinite(sample.receivedAt) && Number.isFinite(sample.outputTokens))
+    .slice(-8192) : [];
+  let speed = cached ? { last: cached.last ?? null, tokens: cached.tokens ?? 0, ms: cached.ms ?? 0 } :
+    { last: null, tokens: 0, ms: 0 };
   let dirty = false;
   function flush() {
     if (!dirty || !threadId || !cache) return;
-    cache.set(threadId, { ...speed });
+    cache.set(threadId, { ...speed, samples: samples.slice(-8192) });
     dirty = false;
   }
   function push(sample) {
     const prev = samples.at(-1);
     const dt = prev && sample.receivedAt - prev.receivedAt;
     const delta = prev && sample.outputTokens - prev.outputTokens;
-    if (dt >= 0 && dt <= SAMPLE_WINDOW_MS && delta > 0) {
+    if (prev?.turnId === sample.turnId && dt >= 0 && dt <= SAMPLE_WINDOW_MS && delta > 0) {
       let i = samples.length - 1;
-      while (i > 0 && samples[i-1].receivedAt >= sample.receivedAt - SAMPLE_WINDOW_MS) i--;
+      while (i > 0 && samples[i-1].turnId === sample.turnId && samples[i-1].receivedAt >= sample.receivedAt - SAMPLE_WINDOW_MS) i--;
       const first = samples[i];
       const span = sample.receivedAt - first.receivedAt;
       if (span > 0 && sample.outputTokens > first.outputTokens) {
@@ -131,7 +135,7 @@ export function createMetricStream(threadId, cache) {
     }
     samples.push(sample);
     if (dt < 0) samples.sort((a,b) => a.receivedAt - b.receivedAt);
-    const cutoff = Date.now() - CURVE_WINDOW_MS;
+    const cutoff = sample.receivedAt - CURVE_WINDOW_MS;
     while (samples.length && (samples[0].receivedAt < cutoff || samples.length > 8192)) samples.shift();
     return { tps: speed.last };
   }
@@ -139,7 +143,9 @@ export function createMetricStream(threadId, cache) {
     samples, push, flush,
     get last() { return speed.last; },
     averageTps: () => speed.ms > 0 ? 1000 * speed.tokens / speed.ms : null,
-    beginTurn() { samples.length = 0; },
+    // 新 turn 不清空 task 曲线；曲线展示 task 最近 300 秒的有效接收历史。
+    beginTurn() {},
+    curveEnd() { return samples.at(-1)?.receivedAt ?? 0; },
     clear() {
       samples.length = 0;
       speed = { last: null, tokens: 0, ms: 0 };
@@ -196,7 +202,12 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
 
   // 常驻采集器已完成分词、计速及轮次校验；切换时直接显示，不重放或重复计数。
   function presentTask(threadId, next, series) {
-    if (threadId !== selectedThreadId) setExpanded(false);
+    // 布局同步不等于数据刷新；相同轮次也可能收到新的 TTFT、用量或终态快照。
+    if (threadId === selectedThreadId && snapshot === next && stream === series) return;
+    if (threadId !== selectedThreadId) {
+      stream.flush();
+      setExpanded(false);
+    }
     selectedThreadId = threadId;
     snapshot = next;
     activeTurnId = next?.turnId ?? '';
@@ -226,9 +237,11 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
       chartCanvas.height = height;
     }
     ctx.clearRect(0, 0, width, height);
+    // 以 task 最后一次有效样本为曲线终点，而不是以当前墙上时间为终点。
+    // 停流后用户稍后再展开，仍能回看最后一段有效曲线。
     const points = stream.samples
-      .filter((sample) => sample.threadId === selectedThreadId && sample.turnId === activeTurnId)
-      .filter((sample) => sample.receivedAt >= Date.now() - CURVE_WINDOW_MS);
+      .filter((sample) => sample.threadId === selectedThreadId)
+      .filter((sample) => sample.receivedAt >= stream.curveEnd() - CURVE_WINDOW_MS);
     ctx.strokeStyle = getComputedStyle(root).getPropertyValue('--line-strong');
     ctx.lineWidth = Math.max(1, window.devicePixelRatio);
     for (let i = 1; i < 4; i += 1) {
@@ -239,7 +252,8 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
     const rates = points.slice(1).map((point, i) => {
       const dt = point.receivedAt - points[i].receivedAt;
       const delta = point.outputTokens - points[i].outputTokens;
-      return dt > 0 && dt <= SAMPLE_WINDOW_MS && delta >= 0 ? delta * 1000 / dt : null;
+      const sameTurn = point.turnId === points[i].turnId;
+      return sameTurn && dt > 0 && dt <= SAMPLE_WINDOW_MS && delta >= 0 ? delta * 1000 / dt : null;
     });
     const max = Math.max(1, ...rates);
     ctx.strokeStyle = getComputedStyle(root).getPropertyValue('--accent');
@@ -268,8 +282,11 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
   }
 
   function scheduleChart() {
-    if (!chartCanvas) return;
-    if (chartFrame) cancelAnimationFrame(chartFrame);
+    if (!chartCanvas || chartFrame) return;
+    // ResizeObserver and render() can both request a repaint in the same frame.
+    // Keep the first pending frame instead of cancelling it repeatedly; top-layer
+    // popover layout may emit several observer callbacks before one paint, and
+    // cancelling on every callback can starve the canvas after reopening details.
     chartFrame = requestAnimationFrame(() => {
       chartFrame = 0;
       drawChart();
@@ -306,13 +323,15 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
     const grid = createElement('div', 'detail-grid');
     const chartWrap = createElement('div', 'chart-wrap');
     const chartHeader = createElement('div', 'chart-header');
-    chartHeader.append(createElement('span', 'lazy-note', '最近 60 秒 · tok/s'), createElement('span', 'lazy-note', snapshot?.estimatedSpeed ? '接收速度（估）' : '接收速度'));
+    chartHeader.append(createElement('span', 'lazy-note', '最近 300 秒 · tok/s'), createElement('span', 'lazy-note', snapshot?.estimatedSpeed ? '接收速度（估）' : '接收速度'));
     chartCanvas = createElement('canvas', 'chart-canvas');
     chartCanvas.dataset.testid = 'chart-canvas';
     chartWrap.append(chartHeader, chartCanvas);
     refs.details.replaceChildren(grid, chartWrap);
     chartResizeObserver = new ResizeObserver(scheduleChart);
     chartResizeObserver.observe(chartCanvas);
+    // 首次展开同步绘制，避免懒挂载后仅等待 rAF 时在快速回看场景中仍保留默认 300x150 空画布。
+    drawChart();
     scheduleChart();
   }
 
@@ -325,7 +344,13 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
     refs.details.setAttribute('aria-hidden', String(!expanded));
     if (expanded) {
       buildDetails();
-      if (topLayer) refs.details.showPopover();
+      if (topLayer) {
+        refs.details.showPopover();
+        // showPopover() moves the details node into the top layer. Re-schedule
+        // after that layout transition so a freshly reopened canvas is sized
+        // and painted, rather than being left at the browser's 300x150 default.
+        scheduleChart();
+      }
     } else {
       if (topLayer && refs.details.matches(':popover-open')) refs.details.hidePopover();
       refs.details.replaceChildren();
@@ -343,7 +368,9 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
     if (speed !== null) refs.toggle.title += ' · 停流时保留最近接收速度（本地分词估算）';
     if (stream.averageTps() !== null) refs.toggle.title += ` · 会话平均 ${formatTps(stream.averageTps())}`;
     const slots = [makeMetricItem('metric-slot--tps metrics-item--tps', 'tps', formatTps(speed))];
-    if (data.ttftMs !== null) slots.push(makeMetricItem('metric-slot--ttft', 'TTFT', formatTtft(data.ttftMs)));
+    // TTFT 是精简栏的固定字段；尚未收到官方/本地值时显示 `TTFT —`，
+    // 不因为 task 切换或首包尚未到达而把这个字段从布局中移除。
+    slots.push(makeMetricItem('metric-slot--ttft', 'TTFT', formatTtft(data.ttftMs ?? null)));
     if (data.cost !== null) slots.push(makeMetricItem('metric-slot--cost', 'cost', formatCost(data.cost)));
     if (data.contextTokens != null) {
       const usage = formatCompactTokens(data.contextTokens);
@@ -354,15 +381,44 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
       slots.push(context);
     }
     refs.metricSlots.replaceChildren(...slots);
+    updateDensity(root.getBoundingClientRect().width);
     if (expanded) {
       updateDetails();
       scheduleChart();
     }
   }
 
+  function naturalSummaryWidth() {
+    const previous = {
+      width: refs.toggle.style.width,
+      maxWidth: refs.toggle.style.maxWidth,
+      overflow: refs.toggle.style.overflow,
+    };
+    // Temporarily remove the width clamp so the fixed-size items report their
+    // actual required width. This makes hiding depend on real text/content,
+    // not on arbitrary breakpoints or a shrinking tok/s font.
+    refs.toggle.style.width = 'max-content';
+    refs.toggle.style.maxWidth = 'none';
+    refs.toggle.style.overflow = 'visible';
+    const measured = refs.toggle.getBoundingClientRect().width;
+    refs.toggle.style.width = previous.width;
+    refs.toggle.style.maxWidth = previous.maxWidth;
+    refs.toggle.style.overflow = previous.overflow;
+    return measured;
+  }
+
   function updateDensity(width) {
-    root.style.setProperty('--speed-size', Math.min(11, (width - 13) / 6.05) + 'px');
-    root.dataset.density = width < 64 ? 'unavailable' : width < 205 ? 'minimal' : width < 280 ? 'cost-hidden' : width < 405 ? 'context-hidden' : 'full';
+    const available = Number.isFinite(width) && width > 0 ? width : root.getBoundingClientRect().width;
+    // Always start from the complete compact row. Then hide optional fields in
+    // priority order until the fixed-size row fits. The status light and tok/s
+    // are never hidden merely because the composer is narrow.
+    root.dataset.density = 'full';
+    if (naturalSummaryWidth() <= available) return;
+    root.dataset.density = 'cost-hidden';
+    if (naturalSummaryWidth() <= available) return;
+    root.dataset.density = 'context-hidden';
+    if (naturalSummaryWidth() <= available) return;
+    root.dataset.density = 'minimal';
   }
 
   function turnKey(threadId, turnId) {

@@ -10,7 +10,26 @@ import asar
 from monitor import BUNDLE, require_hash
 
 ROOT = Path(__file__).resolve().parent
-FILES = ('README.md', 'THIRD_PARTY_NOTICES.md', 'monitor.py', 'asar.py', 'dist/codex-session-monitor.js')
+FILES = (
+    'README.md',
+    'docs/assets/effect-preview.png',
+    'THIRD_PARTY_NOTICES.md',
+    'docs/ARCHITECTURE_AND_PITFALLS.md',
+    'docs/01_RESEARCH_AND_DECISIONS.md',
+    'docs/02_DEVELOPMENT_TRACKS_AND_PITFALLS.md',
+    'docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md',
+    'dist/codex-session-monitor.js',
+    'runtime/adapter-26.1212.42035.js',
+    'runtime/agent.mjs',
+    'runtime/launch-copy.sh',
+    'runtime/start-isolated.sh',
+    'runtime/prepare-copy-cc-switch.sh',
+    'runtime/verify-copy.mjs',
+    'runtime/verify-copy-business.mjs',
+    'runtime/install-user-integration.sh',
+    'runtime/uninstall-user-integration.sh',
+    'runtime/verify-lifecycle.mjs',
+)
 
 
 def main():
@@ -27,6 +46,7 @@ def main():
                 content = path.read_bytes()
                 member = tarfile.TarInfo(f'{name}/{rel}')
                 member.size = len(content)
+                member.mode = path.stat().st_mode & 0o777
                 archive.addfile(member, io.BytesIO(content))
     checksum = f'{asar.sha256_file(output)}  {output.name}\n'
     output.with_name('SHA256SUMS').write_text(checksum)

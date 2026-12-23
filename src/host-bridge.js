@@ -14,10 +14,10 @@ export function createFeed(view) {
   function select(threadId, restore = true) {
     const epoch = ++generation;
     view.selectThread(threadId);
-    let state = null, start = null, lastTime = 0, cumulative = 0, lastRevision = -1;
+    let state = null, start = null, lastTime = 0, cumulative = 0, lastRevision = -1, turnTtftMs = null;
     const current = () => epoch === generation && Boolean(threadId);
     const matches = p => current() && p?.threadId === threadId;
-    const known = history.get(threadId) ?? {turn:null, retired:new Set()};
+    const known = history.get(threadId) ?? {turn:null, retired:new Set(), latestTtftMs:null};
     if (threadId) {
       history.delete(threadId);
       history.set(threadId, known);
@@ -32,11 +32,21 @@ export function createFeed(view) {
       state = {threadId, turnId, status:'running', cost:state?.cost ?? null,
         contextTokens:state?.contextTokens ?? null, contextWindow:state?.contextWindow ?? null,
         threadOutputTokens:state?.threadOutputTokens ?? null, sessionTokens:state?.sessionTokens ?? null,
-        ttftMs:null, outputTokens:null, tps:state?.tps ?? null, estimatedSpeed:state?.estimatedSpeed ?? false};
+        ttftMs:known.latestTtftMs ?? state?.ttftMs ?? null, outputTokens:null,
+        tps:state?.tps ?? null, estimatedSpeed:state?.estimatedSpeed ?? false};
+      turnTtftMs = null;
       lastTime = cumulative = 0;
       start = null;
       if (view.beginTurn) view.beginTurn(turnId);
       else view.selectThread(threadId);
+      return true;
+    }
+    function rememberTtft(value) {
+      const next = number(value);
+      if (next === null) return false;
+      state.ttftMs = next;
+      turnTtftMs = next;
+      known.latestTtftMs = next;
       return true;
     }
     function publish() {
@@ -50,7 +60,11 @@ export function createFeed(view) {
           (state && state.turnId !== p.turnId && !allowNewTurn) || !begin(p.turnId)) return false;
       if (terminal(state.status) && p.status !== state.status) return false;
       lastRevision = revision;
-      for (const key of fields) if (Object.hasOwn(p,key)) state[key] = number(p[key]);
+      for (const key of fields) {
+        if (!Object.hasOwn(p, key)) continue;
+        if (key === 'ttftMs') rememberTtft(p[key]);
+        else state[key] = number(p[key]);
+      }
       state.status = ['running','completed','aborted'].includes(p.status) ? p.status : 'unknown';
       return publish();
     }
@@ -75,14 +89,18 @@ export function createFeed(view) {
         state.cost = number(u.cost ?? u.total?.cost ?? p.cost) ?? state.cost;
         return publish();
       }
+      // completed 可能携带宿主最终 TTFT；即使先前已收到终态快照，也允许同一轮的
+      // 最终值覆盖本地首包估算，但绝不把另一轮的 TTFT 混进来（上面已校验 turnId）。
+      if (method === 'turn/completed') {
+        const wasTerminal = terminal(state.status);
+        if (!wasTerminal) state.status = p.turn?.status === 'completed' ? 'completed' : 'aborted';
+        const updated = rememberTtft(p.turn?.timeToFirstTokenMs ?? p.timeToFirstTokenMs ?? p.time_to_first_token_ms);
+        if (wasTerminal && !updated) return false;
+        return publish();
+      }
       if (terminal(state.status)) return false;
       if (method === 'thread/compacted' || (method === 'item/completed' && p.item?.type === 'contextCompaction')) {
         state.contextTokens = null;
-        return publish();
-      }
-      if (method === 'turn/completed') {
-        state.status = p.turn?.status === 'completed' ? 'completed' : 'aborted';
-        state.ttftMs = number(p.turn?.timeToFirstTokenMs) ?? state.ttftMs;
         return publish();
       }
       if (method !== 'item/agentMessage/delta' || typeof p.delta !== 'string' || !p.delta ||
@@ -91,7 +109,7 @@ export function createFeed(view) {
       const tokens = encoder.encode(p.delta, [], []).length;
       if (!lastTime) {
         state.estimatedSpeed = true;
-        if (start !== null && state.ttftMs === null) state.ttftMs = Math.round(at-start);
+        if (start !== null && turnTtftMs === null) rememberTtft(Math.round(at-start));
         publish();
       }
       lastTime = at;
@@ -104,7 +122,9 @@ export function createFeed(view) {
       return true;
     }
     if (restore && known.latest && begin(known.latest.turnId)) {
-      state = {...known.latest};
+      known.latestTtftMs = number(known.latestTtftMs) ?? number(known.latest.ttftMs);
+      state = {...known.latest, ttftMs:known.latestTtftMs ?? known.latest.ttftMs ?? null};
+      turnTtftMs = null;
       cumulative = state.outputTokens ?? 0;
       publish();
     }

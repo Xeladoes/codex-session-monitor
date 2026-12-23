@@ -2,7 +2,7 @@
 功能：Codex Native Metrics Host 的双主题样例样式。
 使用：与 index.html、native-metrics.js、app.js 放在同一目录，由任意静态 HTTP 宿主打开。
 输入：组件容器宽度、当前 threadId、快照指标与流式接收样本。
-输出：输入框下方同排指标条、懒加载详情面板和 60 秒曲线。
+输出：输入框下方同排指标条、懒加载详情面板和 300 秒曲线。
 */
 
 :root {
@@ -115,6 +115,8 @@ h2 { margin-top: 7px; font-size: 18px; letter-spacing: -0.035em; }
 .metrics-mount { position:relative; flex:1 1 0; min-width:0; height:0; }
 .native-metrics { position:absolute; inset:0 0 auto; min-width:0; color:var(--text); }
 .metrics-summary { position:absolute; left:0; top:-13px; height:26px; display:flex; width:max-content; max-width:100%; overflow:hidden; align-items:center; gap:5px; padding:0; border:0; background:transparent; border-radius:4px; color:inherit; }
+/* 按下到松开之间可能刷新数值。命中稳定的按钮，不命中会被替换的子节点。 */
+.metrics-summary > * { pointer-events:none; }
 .metrics-status, .native-metrics [data-role="metric-slots"] { display:flex; align-items:center; flex:none; }
 .native-metrics .status-dot { flex:none; background:#949ba3; box-shadow:none; }
 .native-metrics .status-dot--running { background:#209761; }
@@ -128,12 +130,14 @@ h2 { margin-top: 7px; font-size: 18px; letter-spacing: -0.035em; }
 .metric-slot--cost { order:1; }
 .metric-slot--context { order:2; }
 .native-metrics .metric-slot--context .metrics-item__label { display:inline; font:11px system-ui; }
-.native-metrics:not([data-density="full"]) .metric-slot--context { display:none; }
+/* 响应式只隐藏完整指标，不缩小 tok/s 字体；剩余空间不足时由 density 逐级裁减。 */
 .native-metrics[data-density="cost-hidden"] .metric-slot--cost,
+.native-metrics[data-density="context-hidden"] .metric-slot--cost,
+.native-metrics[data-density="context-hidden"] .metric-slot--context,
 .native-metrics[data-density="minimal"] .metric-slot--cost,
-.native-metrics[data-density="minimal"] .metric-slot--ttft,
-.native-metrics[data-density="unavailable"] .metrics-summary { display:none; }
-.native-metrics[data-density="minimal"] .metrics-item--tps { padding-right:0; font-size:var(--speed-size,11px); }
+.native-metrics[data-density="minimal"] .metric-slot--context,
+.native-metrics[data-density="minimal"] .metric-slot--ttft { display:none; }
+.native-metrics[data-density="minimal"] .metrics-item--tps { padding-right:0; }
 .metrics-details { position:absolute; left:0; bottom:20px; z-index:20; display:none; width:min(420px, calc(100vw - 32px)); max-height:310px; overflow:auto; padding:10px; border:1px solid var(--line-strong); border-radius:14px; background:var(--panel-strong); box-shadow:var(--shadow); }
 .composer .metrics-mount, .composer .native-metrics { position:static; }
 .composer .native-metrics { width:100%; }

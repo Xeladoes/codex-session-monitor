@@ -13,7 +13,9 @@ const B = '00000000-0000-4000-8000-000000000002';
     await page.route('https://monitor.test/', r => r.fulfill({contentType:'text/html',body:`<!DOCTYPE html>
       <section data-codex-composer-root data-composer-placement="thread" style="position:fixed;bottom:15px;left:200px;width:700px;height:100px">
         <div data-above-composer-conversation-id="${A}"></div>
-        <button data-composer-navigation-target="permissions" style="position:absolute;bottom:10px;height:26px">完全访问</button>
+        <div data-composer-leading-controls style="position:absolute;left:0;right:0;bottom:0;height:40px">
+          <button data-composer-navigation-target="permissions" style="position:absolute;bottom:10px;left:40px;height:26px">完全访问</button>
+        </div>
       </section>`}));
     await page.goto('https://monitor.test/');
     await page.evaluate(() => {

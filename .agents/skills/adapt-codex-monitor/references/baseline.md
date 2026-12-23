@@ -1,35 +1,37 @@
-# 已验收基线：v1.0.0（内部 v9）
+# 已验收基线：v1.1.0（运行时注入）
 
-2026-12-21，Ubuntu 22.04 x86-64，Linux Codex Desktop `26.1111.71025`。正式版用户确认运行正常；发布构建应与该版本逐字节一致。未验证其他发行版或不同架构。使用 Python 3.10+、Node.js 22 和 npm 锁文件。
+2026-12-23，Ubuntu 22.04 x86-64，Linux Codex Desktop `26.1212.42035`。运行时注入方案已在独立复制版完成真实 renderer 验收，并已由用户实装到正式版。未验证其他发行版或不同架构。使用 Python 3.10+、Node.js 22 和 npm 锁文件。
 
 | SHA-256 对象 | 值 |
 |---|---|
-| `/usr/lib/chatgpt/resources/app.asar` 官方原版 | `b5d8ab4658700ac232628b47c17e634bfc0162340698b7a4f04784cd699296a4` |
-| `dist/codex-session-monitor.js` | `4e4ecb68e592144eee00a37b782278bd68f1874f0e823ef3df73878895349708` |
-| 监控版 ASAR | `505838e569ab512ca69ed095d98f7623464d0bf58cc628ea43210f68024bcd46` |
+| `/usr/lib/chatgpt/resources/app.asar` 官方原版 | `3c732c6c3c06a99f621e86d8700c2c44062ab2cfb47a8d1f33bd16941cbdfe05` |
+| `dist/codex-session-monitor.js` | `3f0f7e1a57d3d467176c8a341cd6a09c787c8b3b3ba557a6f98fa40430c60c6a` |
+| app.asar 持久修改 | `0 字节（当前方案不修改官方 ASAR）` |
 
-## 重新定位方法
+## 当前适配边界
 
-- 在 `asar.py` 使用 `read_asar_header`、`iter_files`、`get_entry`、`read_entry` 只读检查副本。检查 `package.json` 的 `version`；将入口 `webview/index.html` 中唯一的 `</body>` 前插入同源脚本，拒绝重复注入。新增文件 `webview/assets/codex-session-monitor.js`。
-- 第三个变更条目是 `webview/assets/async/907538.ecc2548eda.js`。文件名和压缩变量会变，搜索 `forHost(`、`item/agentMessage/delta`、`subscribe` 和 `connection`，结合上下文确认客户端 RPC、管理器返回值和就绪连接三处。准确替换见 `patch_bridge()`。每个旧片段必须唯一；保留原返回值和控制流。查验 `__codexMonitorRpc` 及 `__codexMonitorRpcHost` 的来源，不能向其他主机订阅。其余条目只应重排偏移，未改动的文件内容必须相同。
-- `src/placement.js` 用 `data-codex-composer-root`、`data-above-composer-conversation-id` 和本地活动行校验身份。权限按钮或左侧添加按钮做定位，误判时隐藏而非改原按钮。`src/standalone_renderer.js` 用独立 Shadow DOM、顶层 popover 及视口坐标。保持失焦可见；无布局时仍采集。
-- 一个本机 RPC 订阅按任务分发至 `src/host-bridge.js`，分别处理开始、文本增量、用量、压缩、完成。`src/native-metrics.js` 只绘制当前任务，保留最近速度和按有效区间加权的平均值。验证 A/B 交错、迟到消息、最小化、断线重连、窄屏和收起无画布。
+- 通过用户级 `chatgpt.desktop` 启动包装器增加回环 CDP 参数；不修改官方 `app.asar` 或 `webview.asar`。
+- `runtime/agent.mjs` 通过 CDP 注入外置 adapter 和 bundle；`runtime/adapter-26.1212.42035.js` 在真实 React root 中定位 `hostId === "local"` 的官方 `RpcStub`。
+- 只有真实 Codex renderer 的 composer 才算通过；禁止创建 synthetic surface、synthetic composer 或伪造 RPC 事件。
+- `threadId` 是 task 身份；主会话和 subagent 各自挂载，切换 task 后恢复各自状态。
+- `tok/s` 只统计连续实时 `item/agentMessage/delta` 的有效接收区间；TTFT、首包前等待和无新消息等待不计入速度。
 
-## 生成新版本候选（只用副本）
+## 官方更新后的适配步骤
 
-在独立工作区复制可信新版至 `staging/<新版本>/original.asar`，核对实际包版本、哈希后更新 `LOCKED_VERSION`、`LOCKED_SHA256` 和入口锚点。`npm run build` 后运行下例；它不写系统目录，不覆盖已有候选。先检查改动范围，再将本轮候选哈希写入 `BUNDLE_SHA256` 和 `PATCHED_SHA256`，按 Skill 完成验收。
+1. 先读取 README、`docs/ARCHITECTURE_AND_PITFALLS.md`、`docs/02_DEVELOPMENT_TRACKS_AND_PITFALLS.md`、`docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md` 和本文件。
+2. 只读确认新版本、`app.asar` SHA、CDP 参数、`/json/list`、renderer target、`Page.addScriptToEvaluateOnNewDocument`、`Runtime.evaluate` 和官方本地 RPC 结构；不修改正式安装目录。
+3. 在 `staging/<version>/` 复制官方客户端，使用独立 `HOME`、`CODEX_HOME`、Electron profile 和 CDP 端口；如需 CC Switch，运行 `runtime/prepare-copy-cc-switch.sh`，禁止复制正式凭据、Cookie、密钥或历史会话。
+4. 若接口未变，继续使用当前外置 bundle 和 adapter；若接口变化，只修改 `runtime/adapter-<version>.js` 或 `runtime/agent.mjs`，并在复制版重新验证。
+5. 运行 `npm test`、`npm run package` 和真实复制版业务探针；必须验证真实 composer、主会话/subagent 同时显示、关闭/重新打开 subagent、task 切换后 TTFT 保留、tok/s、300 秒曲线、窄窗口、失焦后台采集和断线重连。
+6. 只有复制版真实行为验收通过并获得用户明确授权后，才运行 `bash runtime/install-user-integration.sh` 更新用户级入口。失败时保留日志和 hash，不能跳过校验或覆盖正式 Codex。
 
-```bash
-python3 - <<'PY'
-from pathlib import Path
-import asar
-source = Path('staging') / asar.LOCKED_VERSION / 'original.asar'
-if asar.sha256_file(source) != asar.LOCKED_SHA256:
-    raise SystemExit('原版 SHA 不匹配')
-result = asar.build_patched_asar(source, source.with_name('candidate.asar'), Path('dist/codex-session-monitor.js'))
-for key in ('changed_entries', 'source_sha256', 'bundle_sha256', 'patched_sha256'):
-    print(key, result[key])
-PY
-```
+## 关键文件
 
-若一次适配需要多轮迭代，使用新的候选文件名及独立暂存路径，不能覆盖之前的原件、备份或候选。新基线仅在正式验收通过后归档。完整监控版只在安装目标机器本地生成，绝不随 Release 分发。
+- `runtime/agent.mjs`：CDP agent 与注入生命周期。
+- `runtime/adapter-26.1212.42035.js`：Codex 26.1212.42035 的内部 RPC 定位适配器。
+- `runtime/install-user-integration.sh` / `runtime/uninstall-user-integration.sh`：用户级启动集成与卸载。
+- `runtime/launch-copy.sh` / `runtime/start-isolated.sh`：隔离复制版启动。
+- `runtime/verify-copy-business.mjs` / `runtime/verify-lifecycle.mjs`：真实业务探针与生命周期测试。
+- `src/host-bridge.js`、`src/placement.js`、`src/native-metrics.js`、`src/standalone_renderer.js`：事件、定位、统计与 UI。
+
+完整监控版只在本机生成和安装，不把官方客户端资源包、隔离 profile、真实日志、task ID、token、Cookie 或 provider 密钥随 Release 分发。
