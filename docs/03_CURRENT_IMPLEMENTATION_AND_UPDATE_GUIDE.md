@@ -33,16 +33,16 @@
 
 启动和生命周期：
 
-- 复制版：`runtime/start-isolated.sh`（见 3.10）；不要在副本使用中运行 `verify-copy.mjs`，它会清理同一 staging 下的进程；
+- 复制版：`runtime/start-isolated.sh`（见 3.10.3）；不要在副本使用中运行 `verify-copy.mjs`，它会清理同一 staging 下的进程；
 - 用户级集成：`bash runtime/install-user-integration.sh`；包装器在 Codex 退出后结束 agent；
 - CDP 仅绑定 `127.0.0.1`，不暴露到局域网；
 - 如果 Node、端口或 agent 不可用，wrapper 失败降级为直接启动官方 Codex，不修改官方启动文件。
 
-旧版 `monitor.py`、`asar.py` 和 `install-formal.sh` 保留作历史回滚/追溯工具，不属于当前方案的安装路径。
+旧版 ASAR 安装命令只供历史追溯，禁止用于当前交付。构建和打包仍复用 `asar.py` 与 `monitor.py` 的摘要校验，不会因此修改客户端。
 
 ## 3.2 当前基线
 
-- 项目版本：`v1.1.0`，当前正式采用运行时注入方案；
+- 项目版本：`v1.2.1` 候选（复制版验证，未正式安装）；
 - Codex Desktop：`26.1212.42035`；
 - 平台：Ubuntu 22.04，Linux x86-64；
 - 正式 `/usr/lib/chatgpt/resources/app.asar` SHA-256：
@@ -51,10 +51,10 @@
 - 复制版 `webview.asar` SHA-256：
   `aaab86d3a0a19bd242dab60e2f7bb8ad132eeb3d2a9063550b96e084171747b1`；
 - 外置 bundle SHA-256：
-  `3f0f7e1a57d3d467176c8a341cd6a09c787c8b3b3ba557a6f98fa40430c60c6a`；
+  `4760667009f6022a6b6ac4514c09f0d1d74a2b8fc6ff3773d566cd0079786838`；
 - 版本 adapter：`runtime/adapter-26.1212.42035.js`。
 
-这些 hash 只用于确认当前副本和正式文件边界，不代表其他 Codex 构建兼容。
+这些 hash 只用于确认当前副本和正式文件边界，不代表其他 Codex 构建兼容。当前 v1.2.1 已在本机正式版安装，用户实际使用未发现问题。
 
 ## 3.3 Renderer 加载入口
 
@@ -123,6 +123,7 @@ turn/started
 turn/completed
 thread/tokenUsage/updated
 item/agentMessage/delta
+item/started
 item/completed
 thread/compacted
 ```
@@ -136,7 +137,7 @@ params.threadId
 params.turn.id
 ```
 
-用途：创建当前 task 的新 turn，重置本轮增量统计并记录 TTFT 起始时间。
+用途：创建当前 task 的新 turn，重置本轮增量统计并记录第一步的估算起点。
 
 ### `item/agentMessage/delta`
 
@@ -145,20 +146,28 @@ params.turn.id
 ```text
 params.threadId
 params.turnId 或 params.turn.id
+params.itemId（可用时）
 params.delta
 ```
 
 用途：接收可见文本增量，使用本地 `js-tiktoken` 估算输出 token，计算最近 `tok/s` 和 task 平均速度。
 
-边界：
+**速度分子和分母必须来自同一段可见正文。** 只对 `item/agentMessage/delta` 分词，使用 `performance.now()` 计算间隔。首包建立时间和 token 基线，接收它之前的时间未知，不将首包计入速率分子。后续短分片合并分词以减小拆词误差，内存尾段在 1024 字符、切段或结束时清空，不持久化正文。
 
-- 是可见文本接收速度估算，不是计费速率；
-- 只处理当前 task 和当前 turn；
-- 只在收到实时增量时更新；
-- `tok/s` 和 task 平均只累计连续实时文本增量之间的有效接收时长；
-- TTFT、首包前等待、用户未发起新消息的等待时间不计入速度；
-- 停流保留最后一次有效速度；
-- 超过 2 秒的停顿不计入平均接收时长。
+- 更换 turn、消息结束或切换、工具开始/结束、断线、压缩或文字间隔超过 2 秒都切断接收区间。思考、工具输出、TTFT、等用户输入和最后一字后的等待均不进入速度。
+- 最近速度取当前段最近 2 秒内的 token 差 / 首末文字时间差。至少 3 个不同时刻、跨度至少 500 ms、token 差为正才更新；这些是本项目的抗合包阈值，并非模型限速。短回复只更新首字延迟，不猜速度，停流保留上次有效读数。曲线使用同一速度值，不再对每对毫秒级回调单独求商。
+- 会话平均速度 = 所有已达采样要求的段的有效 token 增量之和 / 对应秒数之和。滚动窗口不重复计数。批量传输或渲染延迟仍可影响测量，不能把本地接收速度当成后端生成速度。
+
+### 分步首字延迟：`turn/started`、`item/started`、`item/completed`
+
+精简栏 `TTFT` 为最近一次，`AVG` 为当前 task 已测到的全部有效首字延迟的算术平均；展开显示中文、估算标记和样本数。每个 `threadId` 独立保存 `latestMs / totalMs / count`，新一轮有结果前保留上次读数。不使用整轮 `turn.timeToFirstTokenMs` 覆盖分步结果。
+
+1. 第一段从 `turn/started` 起算；只在本段第一条包含非空白文字的 `item/agentMessage/delta` 结算一次。推理事件、计划、空消息、工具启动和 stdout 都不是回复首字。
+2. 以 `threadId + turnId + item.id` 配对 `commandExecution`、`mcpToolCall`、`dynamicToolCall`、`collabAgentToolCall`、`fileChange`、`webSearch`、`imageGeneration`、`imageView`。进入工具时放弃尚无正文的等待；并行工具全部完成时，才开始下一次等待。纯工具步骤无可见首字，不记零、不跨段累加。中断、重连和缺失配对不补造样本。
+3. 例：工具执行 14 分钟，返回后 300 ms 首次收到正文，这次记 **300 ms**。若下一条纯文字请求耗时 100 ms，最近为 100 ms，平均为 200 ms。工具执行耗时既不是 TTFT，也不是 tok/s 的分母。
+4. 当前 renderer 没有逐次 HTTP 发出时间。任务开始和最后一个工具返回是请求起点的近似值；仍可能包含调度、排队、推理和事件转发。未来如果宿主提供与步骤严格关联的发送时间，优先替换起点；不能按到达顺序跨 task 匹配代理日志。
+
+**实现对照**（2026-12-24 查阅源码）：[Token Pulse](https://github.com/caprimoon/codexpp-token-pulse/blob/main/tokenlens.js) 的 `codexPlusUsageSettledSpeed` 过滤短采样，按总量和总时长计算；[DeepSeek Harness 的 stepMetrics](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/experimental/client-ui-stats/src/client/stats-fold.ts#L630-L646) 分开首 token 前等待和解码，[汇总](https://github.com/deepseek-ai/deepseek-harness/blob/e018ed8b99eca2bef24dcd5299146e4e9ab002c4/packages/experimental/client-ui-stats/src/client/stats-totals.ts#L29-L33) 对有效时间加权。其 `isTokenDelta` 也接受推理和工具分片，本插件按用户要求仅认正文。[vLLM 的 compute_tpot](https://github.com/vllm-project/vllm/blob/main/vllm/benchmarks/lib/utils.py) 扣除首 token 和 TTFT；本插件看到的是文字包，基线相应改为首包。
 
 ### `thread/tokenUsage/updated`
 
@@ -194,8 +203,8 @@ model_context_window
 
 - 监控节点使用绝对定位覆盖官方 leading-controls 后面的既有空白区，不进入 Codex 原有 flex 流，因此不能推动模型选择、发送等原有控件。
 - `tok/s` 使用固定字号；不再按剩余宽度缩小字体。
-- 精简栏先按实际文本宽度测量完整内容，再依次隐藏 `cost`、`context`、`TTFT`；状态灯和 `tok/s` 始终保留（若连最小状态条都无法容纳，仍以 placement 几何门禁为准）。
-- TTFT 字段固定存在，尚无值时显示 `TTFT —`；task 切换不会因为首包尚未到达而移除该字段。
+- 精简栏先按实际文本宽度测量完整内容，再依次隐藏 `cost`、`context`、`TTFT/AVG` 延迟；状态灯和 `tok/s` 始终保留（若连最小状态条都无法容纳，仍以 placement 几何门禁为准）。
+- `TTFT` / `AVG` 首字延迟在有空间时同时显示；窗口最窄时两者一起隐藏，仅保留状态灯和 tok/s。
 
 ### `turn/completed`
 
@@ -203,11 +212,9 @@ model_context_window
 
 ```text
 params.turn.status
-params.turn.timeToFirstTokenMs
-params.turn.time_to_first_token_ms
 ```
 
-用途：标记完成、中断或失败；完成时优先用官方 TTFT 覆盖本地估算，保留最后有效速度。
+用途：标记完成、中断或失败；丢弃未结算等待，不重写首字延迟，保留最近速度。
 
 ### `item/completed` 与 `thread/compacted`
 
@@ -255,64 +262,65 @@ params.item.type === "contextCompaction"
 - 每个 task 独立维护状态，最多缓存 128 个 task；
 - 失焦、切换应用、最小化不退订；
 - RPC 连接变化时自动重订阅；
-- 本地存储只保存 task 速度的三个数值：最近速度、有效 token 数、有效毫秒数；
+- 按 task 将数值快照、速度累计及最近 300 秒的曲线一起保存至 IndexedDB（每个 task 上限 8192 个样本）；旧版 `state:v2` 只沿用用量等信息，不继承旧速度和旧 TTFT；
 - 不保存聊天内容、凭据或完整事件时间线。
 
-## 3.8 官方更新后的适配流程
+## 3.8 开发、更新与验收流程
 
-### A. 只读复制和基线记录
+**默认交付到“副本可看、脚本可装”为止；用户确认后再实装，实装后需记录正式版实际使用结果。** 先在同版本的真实副本复现，再修改外置代码，用最终构建重测。保留副本给用户确认，不关闭正式 Codex，不自动安装、推送或发布。下列步骤同时适用于日常修复和官方升级适配。
 
-- 不关闭或修改正在运行的正式 Codex；若需要读取安装文件，只读复制到独立 `staging/<版本>-copy/`；
-- 使用隔离 `HOME`、`--user-data-dir` 和 profile；禁止复制正式凭据；
-- 记录新版本、正式 `app.asar` SHA、复制版 `app.asar` SHA、CDP 端口和 adapter 版本；
-- 版本或 hash 未确认时停止，不修改校验值放行。
+### A. 确认基线，选对副本
 
-### B. 先检查稳定接口，再最小更新外置适配器
+1. 在源码根目录检查 `git status --short`，保留已有改动。记录 `dpkg-query -W chatgpt`、官方 `resources/app.asar` 和 `resources/webview.asar` 的 SHA-256；核对原图标启动链、用户级 `.integration-v1.json` 和已安装脚本摘要。区分**已安装、当前进程实际加载、仓库待测**三个版本，不能凭 `dist/` 推断正在运行的版本。
+2. **插件功能或故障**：优先复用同版本、两个 ASAR 摘要均相同的隔离副本和测试会话。**官方升级**：入口和接口仍正常时无需重装；需要适配时，从当前官方安装目录新建 `staging/<版本>-copy/`，不覆盖旧副本。启动与身份核验见 [3.10.3](#3103-启动与识别真实副本)。
+3. 每次操作前核对副本路径、PID、独立 profile、回环端口和目标页面。身份不明就停，不用主屏截图、窗口标题或端口号代替核验。测试请求只发到副本专用 task，不改正式配置，不复制账号、凭据或会话。
 
-依次检查：
+### B. 先复现，再做最小修改
 
-1. Codex 是否接受 `--remote-debugging-address=127.0.0.1` 与动态 `--remote-debugging-port`；
-2. `/json/list` 是否返回 Codex renderer target，WebSocket 是否支持 `Page.addScriptToEvaluateOnNewDocument` 与 `Runtime.evaluate`；
-3. 页面刷新后 new-document script 是否恢复注入；
-4. 真实 React root 中是否仍能定位 `hostId === "local"` 的官方 `RpcStub`，以及它的 `subscribe`、host 过滤和事件字段是否兼容；
-5. Composer、task、主会话和 subagent 的 DOM 语义标识是否仍可定位。
+- 先用已安装版本对应的代码跑一遍用户操作，记录预期、实际和对照组。采集问题分四处检查：宿主有没有通知 → 是否归入正确的 `threadId/turnId` → 数值是否落盘 → 切回后界面是否读到。只记录事件类型、相对时间、次数和数值，不保存正文。未复现时说明证据缺口，不把猜测写成根因。
+- 日常修复只改对应模块，并补能让旧版失败、新版通过的定向测试。官方升级按 [3.9](#39-触发重新适配的变化) 检查启动、CDP、RPC、事件与 DOM；接口没变就复用，变化时只改受影响的外置层。不要改官方 ASAR 或重做界面。
+- 首次检出或锁文件变化运行 `npm ci`。改完执行 `npm run build` 和相关测试，记录 bundle、adapter、agent 的 SHA-256。**构建不等于加载**：`runtime/agent.mjs` 在启动时读取脚本。调试时可只在已核验的空闲副本销毁旧订阅、重载候选；最终验收必须让副本 agent 加载最终文件，并确认页面重载后仍使用它们。不要重复注入、批量杀进程或中断在途请求。
 
-接口未变时不重打 Codex、不写入 `app.asar`，可以继续使用外置 bundle 和 adapter；仅版本变化时新增/更新 `runtime/adapter-<version>.js`。接口变化时只修改 `runtime/agent.mjs` 或 adapter/DOM 兼容层。
+### C. 在真实副本验收最终构建
 
-### C. 复制版启动、测试和证据
+先用 3.10.3 的探针确认原生输入框、挂载位置和订阅。探针成功不代表指标正确。**按用户实际出错的时机操作**；失败就回到 B，修复后重跑，不拿另一个构建的结果交付。
+
+| 验收项 | 操作与通过条件 |
+|---|---|
+| 后台采集 | 记录 A、B 的初值。A 发请求，**首字前**切到 B，B 也发请求。留在 B，检查 IndexedDB `codex-session-monitor` 的 `tasks` 中 A 已更新，再切回核对最近值、平均值与次数。只在完成后切换不能证明后台采集。 |
+| 流式与恢复 | 正文输出中切走，核对后台增量仍增长；待任务完成后重载副本，再打开 A、B，数值应分别恢复且不重复计数。单包只验证首字和保留旧速度，另用连续多包验证新速度。 |
+| 相关功能 | 改动涉及工具、主会话和 subagent、窗口失焦、窄屏或详情时，复测对应场景。检查原控件位置不动、展开才绘图、收起不停止采集。 |
+
+明确区分**真实副本实测、自动化模拟、未验收**。没拿到真实通知或原生输入框时不能宣称业务通过。故障对照、聚合读数和结果留在本地；不要把探针原始输出、profile、真实任务 ID 或日志放入发布包。
+
+#### 锁定验收文件，交付安装命令
+
+1. 真实验收通过后，按实际变更同步 `package.json` / `package-lock.json`、`asar.py` 的 `BUNDLE_SHA256`、`runtime/install-user-integration.sh` 的三项 `hashes`、3.2 和 Skill 的 `references/baseline.md`。分别标记副本候选和正式验收状态。不能只改校验值来绕过失败。
+2. 在源码根目录完成全量检查。`npm test` 已包含临时环境安装、重装和卸载测试；它与打包都会重新构建，最后须比对三项摘要与实测文件一致。若不一致，回到 B、C 重新加载和验收。
 
 ```bash
-npm ci
-npm test
-# 有真实副本运行时，只对该副本使用下列只读探针，端口按启动参数填写
-CODEX_MONITOR_CDP_PORT=19230 node runtime/verify-copy-business.mjs
-node runtime/verify-lifecycle.mjs
+npm test && npm run package && (cd dist && sha256sum -c SHA256SUMS) && git diff --check
+sha256sum dist/codex-session-monitor.js runtime/adapter-26.1212.42035.js runtime/agent.mjs
 ```
 
-必须保留 `staging/<版本>-copy/runtime-evidence.json`、`runtime-agent.jsonl` 和 `real-renderer-evidence.json`，并区分：
+3. 向用户简述原因、修复、实测数据和限制，说明副本是否保留、正式版是否变化。**直接给一条带本机绝对路径的安装命令**，不要让用户建脚本或切目录。下列命令只打印交付文本，不执行安装：
 
-- **真实验证**：复制版启动、隔离 profile、CDP 就绪、target 发现、脚本注入日志、正式 `app.asar` SHA 未变化；如果复制版有真实 composer，还要检查监控 host 直接位于官方 `[data-composer-leading-controls]` 内；
-- **单元契约验证**：`tests/` 中的 DOM fixture/stub 只验证纯函数、状态机和注入代理，不是 Codex 效果截图，不得冒充真实业务验收；
-- **未验证项**：若未登录或没有真实 composer/后端事件，必须明确写“未验收”，不能声称真实输入框 UI、真实 task 事件或真实 subagent 页面已经通过。
+```bash
+printf 'bash %q\n' "$PWD/runtime/install-user-integration.sh"
+```
 
 ### D. 交付与卸载
 
-当前方案不需要正式 `app.asar` 实装。复制版通过后，用户明确要求时才执行：
-
-```bash
-bash runtime/install-user-integration.sh
-```
-
-脚本以本机 `chatgpt` deb 为目标，使用 `/usr/bin/python3` 和支持 `fetch` 的 Node.js（本机验证为 22）。从源码新建工作区时先执行 `npm ci && npm run build`；本机已验收的目录直接用上面的安装命令，不需要再次构建。脚本会校验 bundle、adapter、agent 三个文件的 SHA-256。重新开发需先在副本验收再更新脚本中的 `hashes`，不能通过跳过校验安装。
+由用户执行交付命令，或在用户明确授权代装后执行。已构建的源码目录和已校验的 Release 解压目录都可直接安装。脚本不会启动或关闭 Codex；安装后由用户完全退出正式版一次，再从原图标启动。确认正式版功能后才把候选标为正式通过。GitHub 推送和 Release 发布另需用户要求。
 
 默认安装位置为 `~/.local/share/codex-session-monitor/`（若设置 `XDG_DATA_HOME`，使用该目录下的 `codex-session-monitor/`）。运行时和卸载脚本会复制过去，不依赖原仓库。`.integration-v1.json` 记录受管文件摘要，旧备份不会被接管。正式启动不调用 `prepare-copy-cc-switch.sh`。每次启动动态选择本机端口，避免与调试副本共用。默认日志目录为 `~/.local/state/codex-session-monitor/`。
 
 1. 安装范围仅为当前用户。`~/.local/share/applications/chatgpt.desktop` 对应官方 deb 的 `/usr/share/applications/chatgpt.desktop`，不是另一套 `/opt/codex-desktop` 的 `codex-desktop.desktop`。不运行旧 `install-formal.sh`，不改 ASAR、正式 profile 或 CC Switch 配置，不需要 sudo。若已有同名自定义用户入口，先核实归属，不要覆盖。
 2. 安装后正常完全退出正式客户端一次，再从系统应用菜单点原图标；只关窗口可能仍有后台进程。不要直接运行 `/usr/bin/chatgpt` 或双击系统目录的 `.desktop` 文件，这两种方式绕过用户级入口。若收藏栏仍关联旧客户端，从应用菜单重新固定正确的图标。
-3. 打开本地任务并接收连续文字，检查权限按钮右侧的监控条、TTFT 和速度；切换任务后再切回，确认数值独立。安装成功不等于已订阅真实消息。CDP 仅绑定 `127.0.0.1`，但本机其他进程可能控制窗口，只在可信机器使用。
+3. 打开本地任务并接收连续文字，检查权限按钮右侧的监控条、最近/平均首字延迟和速度；切换任务后再切回，确认最近/平均首字延迟独立。安装成功不等于已订阅真实消息。CDP 仅绑定 `127.0.0.1`，但本机其他进程可能控制窗口，只在可信机器使用。
 4. 官方升级后若桌面 ID、启动路径及内部接口未变，用户级文件通常仍有效。插件自身更新后需重跑安装脚本再重启。若无显示，先核对入口、版本及两个 ASAR 的 SHA，再按 3.4 和 3.6 复查内部接口；不要用旧 ASAR 覆盖新版。
 
-回退：在同一项目目录执行下列命令，完全退出后从原图标重启。保留用户数据和旧版备份。
+回退：由用户执行下列命令，完全退出后从原图标重启。保留用户数据和旧版备份。
 
 ```bash
 bash "${XDG_DATA_HOME:-$HOME/.local/share}/codex-session-monitor/uninstall-user-integration.sh"
@@ -332,12 +340,12 @@ bash "${XDG_DATA_HOME:-$HOME/.local/share}/codex-session-monitor/uninstall-user-
 - Popover、Shadow DOM、ResizeObserver 或 WebView 能力变化；
 - 官方启动器参数或 desktop entry 行为变化。
 
-更新原则：**先只读复制，再最小更新外置 adapter；先复制版通过，再考虑用户级启动集成；旧 hash 不能证明新版本兼容。**
+发现变化时返回 [3.8 开发、更新与验收流程](#38-开发更新与验收流程)。版本号变化本身不要求用户重装。
 
 
-## 3.10 旧 v9 复制版调试方法与 CC Switch 无登录配置
+## 3.10 复制版调试与 CC Switch 配置
 
-这一节记录历史 v9 实装时已经实际使用过的复制和调试方法，作为后续复制版验收的参考；它不表示当前方案要恢复修改 `app.asar`。
+当前操作直接看 [3.10.3](#3103-启动与识别真实副本)。3.10.1 仅供历史追溯，不执行旧版 ASAR 补丁。
 
 ### 3.10.1 v9 的复制方式
 
@@ -389,48 +397,39 @@ requires_openai_auth = false
 4. 本机 CC Switch 代理是否监听 `127.0.0.1:15721`；
 5. Codex app-server 是否读取了副本的配置，而不是因为环境变量或启动器回退到正式配置。
 
-### 3.10.3 当前复制版继续开发的标准命令
+### 3.10.3 启动与识别真实副本
 
-当前外置运行时方案仍然禁止合成界面。复制版启动脚本现在会自动完成以下隔离工作：
+下面以 `26.1212.42035` 为例，在源码根目录执行。换官方版本时，先核对 `start-isolated.sh` 的 adapter 路径、`verify-copy-business.mjs` 的副本目录、版本和预期 SHA，以及安装、打包和测试中的版本引用。**只改端口不会改变探针校验的文件。**
 
-- `HOME` 指向复制版专用目录；
-- `CODEX_HOME=$HOME/.codex`，不读取或复制正式 `~/.codex`；
-- Electron 使用独立 `--user-data-dir`；
-- 只生成包含 `custom` provider 的非敏感 `config.toml`；
-- `model_catalog_json` 只读引用宿主机的 `cc-switch-model-catalog.json`；
-- `experimental_bearer_token = "PROXY_MANAGED"` 只是占位值，不是密钥。
-
-已有副本时不要重复启动，直接用该副本的端口执行第 4 步。以下示例要求 `staging/26.1212.42035-copy/` 已准备好，且第 3 步所用 profile 与端口未占用：
+**有副本先核对，不重复启动。** 检查两个摘要与正式安装一致；若目录不存在才复制。遇到同名但内容不同的目录，先查明来源，不覆盖、不混用。新建副本只复制程序文件，不复制正式用户目录。
 
 ```bash
-# 1. 检查 CC Switch 本地代理；不要输出响应正文、token 或 Cookie
-ss -ltn | grep ':15721'
-curl --noproxy '*' --max-time 5 -sS -D - -o /dev/null http://127.0.0.1:15721/v1/models
-
-# 2. 如需指定模型，显式传入非敏感模型 slug；不传则从本机模型目录选第一个 slug
-export CODEX_MONITOR_COPY_MODEL='gpt-6-astra'
-
-# 3. 启动外置 agent 和真实 Codex 副本（可与旧复制版并行，使用不同 profile/端口）
-CODEX_MONITOR_COPY_STAGE="$PWD/staging/26.1212.42035-copy" \
-CODEX_MONITOR_COPY_PROFILE="$PWD/staging/26.1212.42035-copy/profile-cc-switch" \
-CODEX_MONITOR_CDP_PORT=19230 \
-bash runtime/start-isolated.sh
-
-# 4. 在另一个终端的同一项目目录执行；没有真实 composer 就记录“未验收”
-CODEX_MONITOR_CDP_PORT=19230 node runtime/verify-copy-business.mjs
+stage="$PWD/staging/26.1212.42035-copy"
+profile="$stage/profile-cc-switch"
+port=19236  # 示例；已有副本使用其实际端口，新启动选空闲端口
+if [ ! -e "$stage" ] && [ ! -L "$stage" ]; then
+  mkdir -p "$PWD/staging" && cp -a /usr/lib/chatgpt "$stage"
+fi
+sha256sum /usr/lib/chatgpt/resources/{app,webview}.asar "$stage"/resources/{app,webview}.asar
+ss -Hlntp "sport = :$port"
 ```
 
-也可以只生成隔离配置而不启动客户端：
+**仅在没有同 profile 运行进程、端口空闲且候选已构建时启动**。本机已配置 CC Switch，先检查代理和模型目录。若环境不同，先解决测试后端，不借用正式登录信息。启动脚本自动准备隔离 `HOME`、`CODEX_HOME`、`--user-data-dir` 和非敏感 provider 配置。需要指定模型时再设置 `CODEX_MONITOR_COPY_MODEL`。
 
 ```bash
-CODEX_MONITOR_HOST_HOME="$HOME" \
-CODEX_MONITOR_COPY_MODEL='gpt-6-astra' \
-bash runtime/prepare-copy-cc-switch.sh \
-  "$PWD/staging/26.1212.42035-copy/profile-cc-switch"
+test -r "$HOME/.codex/cc-switch-model-catalog.json" &&
+curl --noproxy '*' --max-time 5 -fsS -o /dev/null http://127.0.0.1:15721/v1/models &&
+CODEX_MONITOR_COPY_STAGE="$stage" CODEX_MONITOR_COPY_PROFILE="$profile" \
+CODEX_MONITOR_CDP_PORT="$port" bash runtime/start-isolated.sh
 ```
 
-`runtime/prepare-copy-cc-switch.sh` 是本次新增的安全配置生成脚本：它只从模型目录读取模型 slug，不复制正式配置、账号、密钥、Cookie 或历史会话。验收脚本不得创建 `synthetic surface`、`synthetic composer` 或伪造 RPC 事件来冒充真实业务效果。只有真实复制版出现官方 composer，并且监控节点直接位于该 composer 的 `[data-composer-leading-controls]` 内时，才可以报告“原生界面已验收”。
+**连接前再核验**：在另一终端设置同样的 `stage`、`profile` 和 `port`，用 `ss -Hlntp "sport = :$port"` 找到监听 PID。确认只监听 `127.0.0.1`、`/proc/<PID>/exe` 指向 `$stage/ChatGPT`、命令行的 `--user-data-dir` 为 `$profile/user-data`，并核对 `/json/list` 中的副本 renderer。核对完再打开副本测试 task，等原生输入框就绪后执行：
 
+```bash
+CODEX_MONITOR_CDP_PORT="$port" node runtime/verify-copy-business.mjs
+```
+
+核对 `realComposerAvailable`、`monitorMountedInRealLeadingControls`、`monitorSubscribed` 均为 `true`。副本日志默认在 `$profile/monitor-agent.jsonl`，探针写入 `$stage/real-renderer-evidence.json`，仅供本机排查。**不要运行 `runtime/verify-copy.mjs`**：它可能清理同一 staging 的其他进程。验收结束撤销临时诊断订阅，保留副本和正常监控，供用户查看。
 
 ## 3.11 相关文件
 
@@ -444,3 +443,13 @@ bash runtime/prepare-copy-cc-switch.sh \
 - UI 和统计：[`src/native-metrics.js`](../src/native-metrics.js)
 - 历史 ASAR 工具（当前不调用）：[`asar.py`](../asar.py)、[`monitor.py`](../monitor.py)、[`install-formal.sh`](../install-formal.sh)
 - 版本锁和适配 Skill：[`../.agents/skills/adapt-codex-monitor/references/baseline.md`](../.agents/skills/adapt-codex-monitor/references/baseline.md)、[`../.agents/skills/adapt-codex-monitor/SKILL.md`](../.agents/skills/adapt-codex-monitor/SKILL.md)
+
+## 3.12 后台持久记录与 task 切换修复（v1.2.1）
+
+- 统计订阅在 renderer 生命周期内始终独立于当前 composer；切换 task、失焦、最小化或没有输入框不会停止接收。
+- 每个 task 的数值快照和最近 300 秒曲线写入独立 IndexedDB `codex-session-monitor/tasks`，不再依赖宿主 localStorage 的剩余配额；没有新记录时只读兼容旧 `state:v4` / `speed:v2`。数据库失败时仍退回当前 renderer 内存，不能伪造历史数值。
+- task 尚未加载完数据库时先缓存已到达的通知，按原始到达的 `performance.now()` 继续处理，避免切换瞬间漏掉 TTFT 或正文增量。
+- 容忍部分事件乱序：用量或正文先于 `turn/started` 时按较新的 UUIDv7 turn 接续；旧 turn 不得覆盖新 turn。无法确认请求起点时不补造 TTFT。
+- 速度仍只认连续可见正文；单包/合包只更新 TTFT，不猜 tok/s。精简栏悬停提示会说明“本轮仅收到一个正文包”或采样不足。
+- 新增 `tests/background-store.cjs` 覆盖 localStorage 写满、首字前切换、后台工具/正文、重载恢复和 task 隔离。
+- 首次收到新轮、首字、首个有效速度和收到终态时立即提交；连续正文期间约每秒保存，切换或隐藏时刷新未提交记录。验收时应在 A 首字前切到 B，在 B 中核对 A 已落盘，最后切回并重载确认。没有订阅时漏掉的历史包与缺失的起点不回填。

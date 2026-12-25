@@ -2,6 +2,8 @@
 
 本文只记录项目早期的需求拆解、横向方案比较和用户最终拍板结果，不记录具体代码接口。具体开发踩坑见 [02_DEVELOPMENT_TRACKS_AND_PITFALLS.md](02_DEVELOPMENT_TRACKS_AND_PITFALLS.md)，当前版本接口见 [03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md](03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md)。
 
+> **历史记录**：下文的 ASAR 补丁是早期决定，已被外置运行时替代。开发、升级和交付按[更新指南 §3.8](03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md#38-开发更新与验收流程) 执行。
+
 ## 1.1 原始目标
 
 用户希望在 Linux 版 Codex Desktop 的当前输入框下方增加一行当前会话统计，靠左贴近“完全访问”，并满足：

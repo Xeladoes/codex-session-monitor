@@ -48,7 +48,7 @@ require(node.is_file() and os.access(node, os.X_OK) and
 
 # 只有通过复制版验收的三件套可以发布；先整体校验，再写用户目录。
 hashes = {
-    'dist/codex-session-monitor.js': '3f0f7e1a57d3d467176c8a341cd6a09c787c8b3b3ba557a6f98fa40430c60c6a',
+    'dist/codex-session-monitor.js': '4760667009f6022a6b6ac4514c09f0d1d74a2b8fc6ff3773d566cd0079786838',
     'runtime/adapter-26.1212.42035.js': '1890238f891b16c1063d48fc3a23074319e806de059bfc778f2dca4621a218f7',
     'runtime/agent.mjs': '3e9e71ea9dc227a350ea0a2f9cc3eb4fc852c83b839bcbe4b69bb76c1bb972ad',
 }

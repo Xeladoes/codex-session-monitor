@@ -1,22 +1,16 @@
-/*
- * 功能：官方 Codex 26.1111.71025 renderer 的版本锁定会话指标入口。
- * 使用：由 webview/index.html 同源加载；等待被补丁注入的 __codexMonitorRpc，
- *       常驻订阅 local app-server notification，按 task 采集，仅渲染当前会话。
- * 约定：只在当前 renderer 内运行，不访问凭据、不启动外部服务、不显示模型名。
- * 目录：
- *   webview/index.html -> webview/assets/codex-session-monitor.js
- *   renderer bundle    -> window.CodexMonitorBridge / window.__codexMonitorRpc
- */
+/* 外置 renderer：常驻订阅本机 RPC，按 task 采集。只有挂载与绘图依赖当前界面。 */
 import { createNativeMetrics, createMetricStream } from './native-metrics.js';
 import { locateAll } from './placement.js';
-import { createFeed } from './host-bridge.js';
+import { createFeed, textMethod, prepareTokenizer } from './host-bridge.js';
+import { openTaskStore } from './task-store.js';
 import css from './styles.css';
 
 const METHODS = [
   'turn/started',
   'turn/completed',
   'thread/tokenUsage/updated',
-  'item/agentMessage/delta',
+  textMethod,
+  'item/started',
   'item/completed',
   'thread/compacted',
 ];
@@ -53,13 +47,12 @@ function normalizeEvent(event) {
     const status = p.turn?.status;
     if (!['completed', 'failed', 'interrupted', 'aborted'].includes(status)) return null;
     const turn = { id: turnId, status };
-    const ttft = p.turn?.timeToFirstTokenMs ?? p.turn?.time_to_first_token_ms;
-    if (Number.isSafeInteger(ttft) && ttft >= 0) turn.timeToFirstTokenMs = ttft;
     return { method: event.method, params: { threadId, turnId, turn } };
   }
-  if (event.method === 'item/agentMessage/delta') {
-    return typeof p.delta === 'string' && p.delta ?
-      { method: event.method, params: { threadId, turnId, delta: p.delta } } : null;
+  if (event.method === textMethod) {
+    if (typeof p.delta !== 'string' || !p.delta) return null;
+    const itemId = typeof p.itemId === 'string' && p.itemId.length <= 256 ? p.itemId : null;
+    return { method:event.method, params:{threadId, turnId, itemId, delta:p.delta} };
   }
   if (event.method === 'thread/tokenUsage/updated') {
     const u = p.tokenUsage ?? p.token_usage;
@@ -77,8 +70,8 @@ function normalizeEvent(event) {
     if (Number.isSafeInteger(window) && window > 0) tokenUsage.modelContextWindow = window;
     return Object.keys(tokenUsage).length ? { method: event.method, params: { threadId, turnId, tokenUsage } } : null;
   }
-  if (event.method === 'item/completed' && p.item?.type === 'contextCompaction') {
-    return { method: event.method, params: { threadId, turnId, item: { type: 'contextCompaction' } } };
+  if ((event.method === 'item/started' || event.method === 'item/completed') && p.item && typeof p.item === 'object') {
+    return { method:event.method, params:{threadId,turnId,item:{id:p.item.id,type:p.item.type}} };
   }
   if (event.method === 'thread/compacted') {
     return { method: event.method, params: { threadId, turnId } };
@@ -87,14 +80,14 @@ function normalizeEvent(event) {
 }
 
 // 订阅只跟随本机 RPC 的生命周期。切换任务、窗口失焦、没有输入框都不退订。
-function watchLocalRpc(onEvent) {
+function watchLocalRpc(onEvent, onDisconnect) {
   let connection = null;
   let stopped = false;
   let timer;
   function detach() {
     const old = connection;
     connection = null;
-    if (old) dispose(old.handle);
+    if (old) { onDisconnect(); dispose(old.handle); }
   }
   function check() {
     if (stopped) return;
@@ -116,14 +109,18 @@ function watchLocalRpc(onEvent) {
     if (rpc !== connection?.rpc && typeof rpc?.subscribe === 'function') {
       detach();
       const slot = connection = { rpc, handle: null };
-      const broken = () => { if (connection === slot) detach(); };
+      const broken = () => {
+        if (connection !== slot) return;
+        if (adapter?._cached === rpc) adapter._cached = null;
+        detach();
+      };
       try {
         const pending = rpc.subscribe({
           type: 'notification', key: { hostId: 'local' }, methods: METHODS,
           listener(event) {
             if (connection !== slot) return;
             const normalized = normalizeEvent(event);
-            if (normalized) onEvent(normalized);
+            if (normalized) onEvent(normalized, performance.now());
           },
         });
         slot.handle = pending;
@@ -151,29 +148,59 @@ function watchLocalRpc(onEvent) {
   };
 }
 
-// 一个任务一个独立的轮次状态机和数值序列。后台任务没有 DOM、画布或定时器。
-function makeTask(threadId, cache, stateCache) {
-  const stream = createMetricStream(threadId, cache);
-  const task = { stream, snapshot: stateCache.get(threadId) };
-  const feed = createFeed({
-    selectThread() {},
-    beginTurn: stream.beginTurn,
-    pushStreamSample: stream.push,
-    importSnapshot(next) {
-      // 新订阅的首个通知可能只有用量，或这轮只收到一个文字包。只沿用本 task
-      // 的最后有效测量，不把旧 turn 的终态、累计输出或文本带入新一轮。
-      task.snapshot = {
-        ...next,
-        tps: stream.last ?? next.tps ?? task.snapshot?.tps ?? null,
-        ttftMs: next.ttftMs ?? task.snapshot?.ttftMs ?? null,
-      };
-      stateCache.set(threadId, task.snapshot);
-      if (next.status === 'completed' || next.status === 'aborted') stream.flush();
-    },
-    destroy: stream.flush,
+// 界面只展示已就绪的 task。数据库读取期间先订阅并保留真实到达时间，
+// 不能等切回或等磁盘读取完才开始计时；从不把通知或文字写入数据库。
+function makeTask(threadId, store, schedule) {
+  let pending = [], selected, feed, timer, dirty = false, disposed = false;
+  const task = {snapshot:null, stream:null, notify, disconnect, destroy, flush};
+  function flush() {
+    clearTimeout(timer);
+    timer = null;
+    if (!dirty || !task.stream) return;
+    dirty = false;
+    store.save(threadId, task.snapshot, task.stream.checkpoint());
+  }
+  function notify(event, at, monoAt) {
+    if (!selected) { pending.push([event, at, monoAt]); return false; }
+    const old = task.snapshot;
+    const changed = selected.notify(event, at, monoAt);
+    if (!changed) {
+      if (event.method === 'item/completed' && event.params.item?.type === 'agentMessage') flush();
+      return false;
+    }
+    dirty = true;
+    const next = task.snapshot;
+    if (next.status !== 'running' || next.turnId !== old?.turnId ||
+        next.latencyStats.count !== old?.latencyStats?.count || (next.speedMeasured && !old?.speedMeasured)) flush();
+    else timer ??= setTimeout(flush, 1000);
+    return true;
+  }
+  function disconnect() {
+    if (!selected) { pending.push(null); return; }
+    selected.disconnect();
+    flush();
+  }
+  function destroy() {
+    disposed = true;
+    pending = [];
+    flush();
+    feed?.destroy();
+  }
+  store.load(threadId).then(({snapshot, speed}) => {
+    if (disposed) return;
+    const stream = task.stream = createMetricStream(threadId, {get: () => speed});
+    feed = createFeed({
+      selectThread() {}, beginTurn: stream.beginTurn, pushStreamSample: stream.push,
+      importSnapshot(next) {
+        task.snapshot = {...next, tps: stream.last ?? next.tps ?? task.snapshot?.tps ?? null};
+      },
+      destroy() {},
+    }, snapshot);
+    selected = feed.select(threadId);
+    for (const args of pending) args ? notify(...args) : disconnect();
+    pending = [];
+    schedule();
   });
-  task.notify = feed.select(threadId).notify;
-  task.destroy = feed.destroy;
   return task;
 }
 
@@ -216,69 +243,11 @@ function positionMount(anchor, slot) {
   anchor.style.width = `${Math.max(0, slot.width)}px`;
 }
 
-// 切换、完成或退出时按 task 保存速度与最近 300 秒的数值样本，不存消息文本。
-function makeSpeedCache() {
-  const fallback = new Map();
-  const key = id => `codex-monitor:speed:v1:${id}`;
-  return {
-    get(id) {
-      if (fallback.has(id)) return { ...fallback.get(id) };
-      try {
-        const data = JSON.parse(localStorage.getItem(key(id)));
-        if (Number.isFinite(data?.last) && data.last > 0 &&
-            Number.isSafeInteger(data.tokens) && data.tokens > 0 &&
-            Number.isSafeInteger(data.ms) && data.ms > 0) {
-          return {
-            last: data.last, tokens: data.tokens, ms: data.ms,
-            samples: Array.isArray(data.samples) ? data.samples.slice(-8192) : [],
-          };
-        }
-      } catch { /* 存储受限或记录损坏时从当前会话重新采样。 */ }
-      return null;
-    },
-    set(id, data) {
-      try {
-        localStorage.setItem(key(id), JSON.stringify(data));
-        fallback.delete(id);
-      } catch {
-        fallback.set(id, data);
-        if (fallback.size > MAX_TASKS) fallback.delete(fallback.keys().next().value);
-      }
-    },
-  };
-}
-
-function makeTaskStateCache() {
-  const fallback = new Map();
-  const key = id => `codex-monitor:state:v2:${id}`;
-  return {
-    get(id) {
-      if (fallback.has(id)) return { ...fallback.get(id) };
-      try {
-        const data = JSON.parse(localStorage.getItem(key(id)));
-        return data && data.threadId === id ? data : null;
-      } catch { return null; }
-    },
-    set(id, snapshot) {
-      if (!snapshot || snapshot.threadId !== id) return;
-      const data = {
-        threadId: id, turnId: snapshot.turnId, status: snapshot.status,
-        ttftMs: snapshot.ttftMs, outputTokens: snapshot.outputTokens,
-        threadOutputTokens: snapshot.threadOutputTokens, sessionTokens: snapshot.sessionTokens,
-        contextTokens: snapshot.contextTokens, contextWindow: snapshot.contextWindow,
-        tps: snapshot.tps, cost: snapshot.cost, estimatedSpeed: snapshot.estimatedSpeed,
-      };
-      try { localStorage.setItem(key(id), JSON.stringify(data)); fallback.delete(id); }
-      catch { fallback.set(id, data); }
-    },
-  };
-}
-
 function start() {
   if (globalThis.__codexMonitorStarted) return;
   globalThis.__codexMonitorStarted = true;
-  const cache = makeSpeedCache();
-  const stateCache = makeTaskStateCache();
+  globalThis.requestIdleCallback?.(prepareTokenizer, {timeout:2000});
+  const store = openTaskStore();
   const tasks = new Map();
   const views = new Map();
   let frame = 0;
@@ -302,6 +271,7 @@ function start() {
   }
 
   function destroyView(view) {
+    tasks.get(view.threadId)?.flush();
     view.ui.setExpanded(false);
     view.ui.destroy();
     view.anchor.remove();
@@ -317,31 +287,32 @@ function start() {
       let victim;
       for (const [key, old] of tasks) {
         victim ??= key;
-        if (old.snapshot?.status !== 'running') { victim = key; break; }
+        if (old.stream && old.snapshot?.status !== 'running') { victim = key; break; }
       }
       tasks.get(victim).destroy();
       tasks.delete(victim);
     }
-    task ??= makeTask(id, cache, stateCache);
+    task ??= makeTask(id, store, schedule);
     tasks.set(id, task);
     return task;
   }
 
   function present(view, threadId, task) {
+    if (view.threadId !== threadId) tasks.get(view.threadId)?.flush();
     view.threadId = threadId;
     view.ui.presentTask(threadId, task.snapshot, task.stream);
   }
 
-  function flushAll() { for (const task of tasks.values()) task.stream.flush(); }
+  function flushAll() { for (const task of tasks.values()) task.flush(); }
 
-  const rpc = watchLocalRpc(event => {
+  const rpc = watchLocalRpc((event, monoAt) => {
     const id = event.params.threadId;
     const task = taskFor(id);
-    if (!task.notify(event) || document.hidden) return;
+    if (!task.notify(event, Date.now(), monoAt) || document.hidden) return;
     for (const view of views.values()) {
       if (view.threadId === id) present(view, id, task);
     }
-  });
+  }, () => { for (const task of tasks.values()) task.disconnect(); });
 
   function sync() {
     frame = 0;
@@ -353,8 +324,13 @@ function start() {
     for (const slot of found) {
       const threadId = validThreadId(slot.threadId);
       if (!threadId) continue;
-      const view = views.get(slot.composer) ?? createView(slot.composer, slot);
       const task = taskFor(threadId);
+      const old = views.get(slot.composer);
+      if (!task.stream) {
+        if (old && old.threadId !== threadId) destroyView(old);
+        continue;
+      }
+      const view = old ?? createView(slot.composer, slot);
       current.add(slot.composer);
       present(view, threadId, task);
       controls.push(slot.composer, slot.permission, ...slot.composer.querySelectorAll('button,[role="button"]'));
@@ -463,6 +439,7 @@ function start() {
       recoveryTimer = 0;
       for (const task of tasks.values()) task.destroy();
       tasks.clear();
+      store.close();
       for (const view of [...views.values()]) destroyView(view);
       views.clear();
       delete globalThis.CodexMonitorBridge;

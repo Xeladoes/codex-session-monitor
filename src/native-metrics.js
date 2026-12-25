@@ -2,13 +2,14 @@
 功能：提供可嵌入输入区工具栏的 Codex 会话指标组件，以及选中会话、快照和实时接收样本 API。
 使用：import { createNativeMetrics } from './native-metrics.js'; const api = createNativeMetrics({ mount, initialThreadId });
 接口：selectThread(threadId)、importSnapshot(snapshot)、pushStreamSample(sample)、clearMetrics()、getState()。
-数据契约：host-bridge.js 提供 threadId、turnId、model、status、ttftMs、outputTokens、threadOutputTokens、tps、cost。
+数据契约：host-bridge.js 提供 threadId、turnId、model、status、latencyStats、outputTokens、threadOutputTokens、tps、cost。
 边界：组件不发现 thread、不自动切换选中项、不读取凭证。调用方必须显式传入当前选中的 threadId。
 */
 
 const STATUS_VALUES = new Set(['running', 'completed', 'aborted', 'unknown']);
 const STATUS_LABELS = { running: '运行中', completed: '已完成', aborted: '已中止', unknown: '未知' };
 const SAMPLE_WINDOW_MS = 2000;
+const MIN_SPAN_MS = 500;
 const CURVE_WINDOW_MS = 300_000;
 
 
@@ -35,7 +36,7 @@ function normalizeSnapshot(snapshot) {
     turnId: cleanString(snapshot.turnId, 'unknown-turn'),
     model: cleanString(snapshot.model),
     status: normalizeStatus(snapshot.status),
-    ttftMs: cleanNumber(snapshot.ttftMs),
+    latencyStats: normalizeLatency(snapshot.latencyStats),
     outputTokens: cleanNumber(snapshot.outputTokens),
     threadOutputTokens: cleanNumber(snapshot.threadOutputTokens),
     sessionTokens: cleanNumber(snapshot.sessionTokens),
@@ -45,6 +46,16 @@ function normalizeSnapshot(snapshot) {
     cost: cleanNumber(snapshot.cost),
     estimatedSpeed: snapshot.estimatedSpeed === true,
     source: snapshot.source === 'measured' ? 'measured' : 'snapshot',
+  };
+}
+
+
+function normalizeLatency(value) {
+  const count = Number.isSafeInteger(value?.count) && value.count > 0 ? value.count : 0;
+  const totalMs = Number.isFinite(value?.totalMs) && value.totalMs >= 0 ? value.totalMs : 0;
+  return {
+    count, totalMs,
+    latestMs: cleanNumber(value?.latestMs),
   };
 }
 
@@ -58,6 +69,8 @@ function normalizeStreamSample(sample, now) {
     threadId,
     turnId: cleanString(sample.turnId, 'unknown-turn'),
     outputTokens,
+    phase: sample.phase,
+    monoAt: cleanNumber(sample.monoAt) ?? cleanNumber(sample.receivedAt) ?? now,
     receivedAt: cleanNumber(sample.receivedAt) ?? now,
   };
 }
@@ -103,6 +116,10 @@ function makeDetailCell(label, value) {
   return cell;
 }
 
+function samePhase(a, b) {
+  return a && a.turnId === b.turnId && a.phase === b.phase;
+}
+
 // 每个任务一份纯数值状态，独立于焦点、动画帧和界面挂载；首包不计入接收时长。
 export function createMetricStream(threadId, cache) {
   const cached = threadId && cache?.get(threadId);
@@ -113,41 +130,60 @@ export function createMetricStream(threadId, cache) {
     { last: null, tokens: 0, ms: 0 };
   let dirty = false;
   function flush() {
-    if (!dirty || !threadId || !cache) return;
+    if (!dirty || !threadId || !cache?.set) return;
     cache.set(threadId, { ...speed, samples: samples.slice(-8192) });
     dirty = false;
   }
+  // 只在同一条可见消息的连续文本流内计时。缓存图点不能作为重载后的第一个包。
+  let first = null, last = null, accountedTokens = 0, accountedMs = 0;
+  const window = [];
   function push(sample) {
-    const prev = samples.at(-1);
-    const dt = prev && sample.receivedAt - prev.receivedAt;
-    const delta = prev && sample.outputTokens - prev.outputTokens;
-    if (prev?.turnId === sample.turnId && dt >= 0 && dt <= SAMPLE_WINDOW_MS && delta > 0) {
-      let i = samples.length - 1;
-      while (i > 0 && samples[i-1].turnId === sample.turnId && samples[i-1].receivedAt >= sample.receivedAt - SAMPLE_WINDOW_MS) i--;
-      const first = samples[i];
-      const span = sample.receivedAt - first.receivedAt;
-      if (span > 0 && sample.outputTokens > first.outputTokens) {
-        speed.last = 1000 * (sample.outputTokens - first.outputTokens) / span;
-        speed.tokens += delta;
-        speed.ms += dt;
-        dirty = true;
-      }
+    const now = sample.monoAt ?? sample.receivedAt;
+    const point = {...sample, monoAt:now, rate:null};
+    if (!samePhase(last, point) || now < last.monoAt || now - last.monoAt > SAMPLE_WINDOW_MS) {
+      first = point;
+      accountedTokens = accountedMs = 0;
+      window.length = 0;
     }
-    samples.push(sample);
-    if (dt < 0) samples.sort((a,b) => a.receivedAt - b.receivedAt);
-    const cutoff = sample.receivedAt - CURVE_WINDOW_MS;
+    if (window.at(-1)?.monoAt === now) {
+      // 同一时刻重复推送是合包，不能作为两次独立计时。首时刻整批均为基线。
+      if (first.monoAt === now) first.outputTokens = point.outputTokens;
+      window.pop();
+    }
+    window.push(point);
+    while (window[0].monoAt < now - SAMPLE_WINDOW_MS) window.shift();
+    const span = now - window[0].monoAt;
+    const tokens = point.outputTokens - window[0].outputTokens;
+    // 少于三个不同接收时刻或不足半秒，无法用 UI 回调区分持续接收与瞬时回放。
+    if (window.length >= 3 && span >= MIN_SPAN_MS && tokens > 0) {
+      point.rate = speed.last = 1000 * tokens / span;
+    }
+    if (point.rate !== null || accountedMs > 0) {
+      const total = point.outputTokens - first.outputTokens;
+      const elapsed = now - first.monoAt;
+      speed.tokens += total - accountedTokens;
+      speed.ms += elapsed - accountedMs;
+      accountedTokens = total;
+      accountedMs = elapsed;
+      dirty = true;
+    }
+    last = point;
+    samples.push(point);
+    const cutoff = point.receivedAt - CURVE_WINDOW_MS;
     while (samples.length && (samples[0].receivedAt < cutoff || samples.length > 8192)) samples.shift();
-    return { tps: speed.last };
+    return { tps: speed.last, measured: point.rate !== null };
   }
   return {
     samples, push, flush,
+    checkpoint: () => ({...speed, samples: samples.slice(-8192)}),
     get last() { return speed.last; },
     averageTps: () => speed.ms > 0 ? 1000 * speed.tokens / speed.ms : null,
     // 新 turn 不清空 task 曲线；曲线展示 task 最近 300 秒的有效接收历史。
-    beginTurn() {},
+    beginTurn() { last = first = null; window.length = 0; },
     curveEnd() { return samples.at(-1)?.receivedAt ?? 0; },
     clear() {
-      samples.length = 0;
+      samples.length = window.length = 0;
+      first = last = null;
       speed = { last: null, tokens: 0, ms: 0 };
       dirty = true;
       flush();
@@ -248,27 +284,22 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
       const y = (height * i) / 4;
       ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
     }
-    if (points.length < 2) return;
-    const rates = points.slice(1).map((point, i) => {
-      const dt = point.receivedAt - points[i].receivedAt;
-      const delta = point.outputTokens - points[i].outputTokens;
-      const sameTurn = point.turnId === points[i].turnId;
-      return sameTurn && dt > 0 && dt <= SAMPLE_WINDOW_MS && delta >= 0 ? delta * 1000 / dt : null;
-    });
-    const max = Math.max(1, ...rates);
+    const valid = points.filter(p => Number.isFinite(p.rate));
+    if (!valid.length) return;
+    const max = Math.max(1, ...valid.map(p => p.rate));
     ctx.strokeStyle = getComputedStyle(root).getPropertyValue('--accent');
     ctx.lineWidth = 2 * window.devicePixelRatio;
     ctx.beginPath();
     const span = points.at(-1).receivedAt - points[0].receivedAt || 1;
-    let join = false;
-    rates.forEach((rate, index) => {
-      if (rate === null) { join = false; return; }
-      const x = (points[index + 1].receivedAt - points[0].receivedAt) * width / span;
-      const y = height - rate / max * (height - 10) - 5;
-      if (!join) ctx.moveTo((points[index].receivedAt - points[0].receivedAt) * width / span, y);
+    let prev = null;
+    for (const point of points) {
+      if (!Number.isFinite(point.rate)) { prev = null; continue; }
+      const x = (point.receivedAt - points[0].receivedAt) * (width - 4) / span + 2;
+      const y = height - point.rate / max * (height - 10) - 5;
+      if (!samePhase(prev, point)) ctx.moveTo(x - 2, y);
       ctx.lineTo(x, y);
-      join = true;
-    });
+      prev = point;
+    }
     ctx.stroke();
   }
 
@@ -303,8 +334,9 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
       ['output', '本轮输出', formatTokens(data.outputTokens ?? null)],
       ['session', '会话总 token', formatTokens(data.sessionTokens ?? null)],
       ['thread', '累计输出', formatTokens(data.threadOutputTokens ?? null)],
-      ['ttft', '首字延迟', formatTtft(data.ttftMs ?? null)],
-      ['speed', '最近接收速度', formatTps(currentTps())],
+      ['latest-latency', '最近首字延迟（估）', formatTtft(data.latencyStats?.latestMs ?? null)],
+      ['average-latency', `平均首字延迟（估，${data.latencyStats?.count ?? 0} 次）`, formatTtft(data.latencyStats?.count ? data.latencyStats.totalMs / data.latencyStats.count : null)],
+      ['speed', speedNote(data) ? '上次有效速度' : '最近接收速度', formatTps(currentTps())],
       ['average', '会话平均速度', formatTps(stream.averageTps())],
     ];
     for (const [key, label, value] of fields) {
@@ -312,9 +344,12 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
       if (!cell) {
         cell = makeDetailCell(label, value);
         cell.dataset.field = key;
-        if (key === 'average') cell.title = '本任务已观测的各轮可见文本，按连续接收时长加权，间隔超过 2 秒不计';
+        if (key === 'average') cell.title = '仅统计连续可见正文，至少 3 个接收时刻、跨度 0.5 秒；工具和超过 2 秒的停顿不计';
         grid.append(cell);
-      } else cell.lastElementChild.textContent = value;
+      } else {
+        cell.firstElementChild.textContent = label;
+        cell.lastElementChild.textContent = value;
+      }
     }
   }
 
@@ -359,19 +394,27 @@ export function createNativeMetrics({ mount, initialThreadId = '', topLayer = fa
     render();
   }
 
+  function speedNote(data) {
+    if (!data.packets || data.speedMeasured) return '';
+    return data.packets === 1 ? '本轮仅收到一个正文包，无法测速' : '本轮连续正文采样不足，尚无新速度';
+  }
+
   function render() {
-    const data = snapshot ?? { status: 'unknown', model: '', cost: null, ttftMs: null };
+    const data = snapshot ?? { status: 'unknown', model: '', cost: null, latencyStats: null };
     refs.statusDot.className = `status-dot status-dot--${data.status}`;
     refs.statusLabel.textContent = STATUS_LABELS[data.status] ?? 'unknown';
     refs.toggle.title = `${refs.statusLabel.textContent} · ${expanded ? '收起' : '展开'}会话统计`;
     const speed = currentTps();
+    if (speedNote(data)) refs.toggle.title += ` · ${speedNote(data)}`;
     if (speed !== null) refs.toggle.title += ' · 停流时保留最近接收速度（本地分词估算）';
     if (stream.averageTps() !== null) refs.toggle.title += ` · 会话平均 ${formatTps(stream.averageTps())}`;
+    const latency = data.latencyStats ?? {latestMs:null, totalMs:0, count:0};
+    const averageLatency = latency.count > 0 ? latency.totalMs / latency.count : null;
     const slots = [makeMetricItem('metric-slot--tps metrics-item--tps', 'tps', formatTps(speed))];
-    // TTFT 是精简栏的固定字段；尚未收到官方/本地值时显示 `TTFT —`，
-    // 不因为 task 切换或首包尚未到达而把这个字段从布局中移除。
-    slots.push(makeMetricItem('metric-slot--ttft', 'TTFT', formatTtft(data.ttftMs ?? null)));
-    if (data.cost !== null) slots.push(makeMetricItem('metric-slot--cost', 'cost', formatCost(data.cost)));
+    slots.push(makeMetricItem('metric-slot--latency-latest', 'TTFT', formatTtft(latency.latestMs)));
+    slots.push(makeMetricItem('metric-slot--latency-average', 'AVG', formatTtft(averageLatency)));
+    refs.toggle.title += ` · 首字延迟估算：任务开始或工具返回至首个回复文字，最近 ${formatTtft(latency.latestMs)}，平均 ${formatTtft(averageLatency)}（${latency.count} 次）`;
+    if (Number.isFinite(data.cost)) slots.push(makeMetricItem('metric-slot--cost', 'cost', formatCost(data.cost)));
     if (data.contextTokens != null) {
       const usage = formatCompactTokens(data.contextTokens);
       const window = formatCompactTokens(data.contextWindow);

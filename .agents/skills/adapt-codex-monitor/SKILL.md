@@ -1,16 +1,13 @@
 ---
 name: adapt-codex-monitor
-description: Use when the user explicitly requests adapting Codex Session Monitor to a new Linux Codex Desktop build, testing a copy, installing the verified runtime integration, or reverting it.
+description: Use on explicit requests to develop, fix, validate, update, install or roll back Codex Session Monitor for Linux Codex Desktop.
 ---
 
-# 适配 Codex 会话监控
+# 开发与适配 Codex 会话监控
 
-只在用户明确要求时执行。以包含 `package.json` 的源码根目录为工作目录，先读 `README.md`、[文档总览](../../../docs/ARCHITECTURE_AND_PITFALLS.md)、[项目开发线路与关键踩坑](../../../docs/02_DEVELOPMENT_TRACKS_AND_PITFALLS.md)、[当前版本方案与更新指南](../../../docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md) 和 [已验收基线](references/baseline.md)。本 Skill 依赖仓库源码，不能只复制本目录。
+只在用户明确要求时执行。在源码根目录先读 [README](../../../README.md)、[更新指南 §3.8](../../../docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md#38-开发更新与验收流程) 和[版本基线](references/baseline.md)。§3.8 是唯一操作流程；历史 ASAR 方案不作为当前安装指令。此 Skill 需要完整源码仓库。
 
-1. **只读识别**：确认正式 Codex 版本、`/usr/lib/chatgpt/resources/app.asar` SHA、官方 `chatgpt.desktop`、`/usr/bin/chatgpt` 启动链和当前用户级 monitor receipt。当前方案不修改 `app.asar`；未知版本或不匹配的启动链是停止适配的条件，不得用旧版 `install-formal.sh` 强装。
-2. **先做适配诊断，再改副本**：检查 CDP 参数、`/json/list` renderer target、CDP WebSocket、React root 中 `hostId === "local"` 的官方 `RpcStub`、事件名/字段、真实 composer DOM 标识和页面刷新后的 new-document script。若变化，记录新旧接口和上下文；不要盲目替换，也不要修改正式安装目录。
-3. **只改复制版**：把新版本复制到不进 Git 的 `staging/<version>/`，使用独立 `HOME`、`CODEX_HOME`、Electron `--user-data-dir`、CDP 端口和日志目录。需要 CC Switch 时仅运行 `runtime/prepare-copy-cc-switch.sh` 生成非敏感 custom provider 配置，禁止复制正式凭据、Cookie、密钥或历史会话。
-4. **最小外置适配**：如果接口未变，复用现有 bundle 和 adapter；如果变化，只新增或更新 `runtime/adapter-<version>.js`，必要时修改 `runtime/agent.mjs`。不得创建 synthetic surface、synthetic composer、伪造 RPC 或重新合成 Codex 界面。
-5. **构建和验收**：运行 `npm ci`、`npm test`、`npm run package`。在真实复制版使用 `CODEX_MONITOR_CDP_PORT=<port> node runtime/verify-copy-business.mjs`，逐项验证主会话/subagent 同时显示、关闭/重新打开 subagent、task 切换后 TTFT 保留、tok/s、task 平均速度、300 秒曲线、窄窗口、失焦后台采集和 CDP 断线重连。没有真实 composer 时只能报告未验收。
-6. **正式安装**：复制版真实行为验收通过且用户明确授权后，先确保正式 Codex 完全退出，再由用户在源码或 Release 解压目录运行 `bash runtime/install-user-integration.sh`。脚本只写用户级 `chatgpt.desktop` 和外置运行时目录，不接触 `/usr/lib/chatgpt/resources/app.asar`；不索取或代填 sudo 密码。用原图标启动并复核功能。
-7. **更新记录**：正式验收成功后同步 README、`docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md`、本基线、版本号和发布包；发布前检查 Git 暂存区、压缩包白名单和 SHA256SUMS。不得提交个人路径、真实 task ID、密钥、客户端资源包、profile、真实日志或截图中的账号信息。未经用户要求不推送或发布。
+- **定位**：只读核对正式版与已装插件，保留工作树已有改动。同版优先复用已核验的隔离副本；官方升级需要适配时另建副本。连接前核对 PID、可执行文件、profile、回环端口和 renderer。不要操作正式窗口、截主屏、复制凭据或运行 `runtime/verify-copy.mjs`。
+- **复现与验收**：按用户实际时机复现，最小改动后确认副本加载的是最终构建。后台问题必须在首字前切走，切回前检查后台记录，再验证重载。失败返回修改，真实验收与模拟分开报告，缺少真实事件时标明未验收。
+- **默认交付**：按 §3.8 核对版本和摘要，运行全量测试及打包校验。保留运行中的副本，报告实测、限制和正式版状态，给出 `bash` 加现有 `runtime/install-user-integration.sh` 绝对路径的一条命令。不要让用户创建文件。
+- **授权边界**：除非用户明确要求代装，否则到交付命令为止。安装后由用户完全退出正式版一次、从原图标启动。正式验证成功再更新基线状态。回退按 §3.8 D 操作。未经明确要求不推送或发布；不得提交本机配置、会话、日志或客户端资源。

@@ -31,6 +31,7 @@ const { chromium } = require('playwright-core');
 
     await page.evaluate(() => {
       const threadId = CodexMonitorBridge.getState().selectedThreadId;
+      performance.now = () => 0;
       window.emitMetric({method: 'turn/started', params: {threadId, turnId: 'turn-1', turn: {id: 'turn-1', status: 'running'}}});
       window.emitMetric({method: 'thread/tokenUsage/updated', params: {
         threadId, turnId: 'turn-1', tokenUsage: {
@@ -38,11 +39,28 @@ const { chromium } = require('playwright-core');
           total: {outputTokens: 670, totalTokens: 174639},
         },
       }});
-      window.emitMetric({method: 'turn/completed', params: {
-        threadId, turnId: 'turn-1', turn: {id: 'turn-1', status: 'completed', timeToFirstTokenMs: 8571},
-      }});
+      performance.now = () => 100;
+      window.emitMetric({method:'item/started',params:{threadId,turnId:'turn-1',item:{id:'r1',type:'reasoning'}}});
+      window.emitMetric({method:'item/agentMessage/delta',params:{threadId,turnId:'turn-1',delta:'hello'}});
     });
-    await page.waitForTimeout(100);
+    assert.equal(await page.locator('.detail-grid').count(), 0);
+    await page.locator('.metrics-summary').click();
+    assert.match(await page.locator('[data-field="average-latency"]').innerText(), /1 次/);
+    await page.evaluate(() => {
+      const threadId = CodexMonitorBridge.getState().selectedThreadId;
+      const item = {id:'command-1',type:'commandExecution'};
+      const send = (method, t, extra) => {
+        performance.now = () => t;
+        window.emitMetric({method,params:{threadId,turnId:'turn-1',...extra}});
+      };
+      send('item/started', 150, {item});
+      send('item/completed', 857150, {item});
+      send('item/agentMessage/delta', 857450, {delta:'ok'});
+      send('turn/completed', 857500, {turn:{id:'turn-1',status:'completed',timeToFirstTokenMs:857425}});
+    });
+    assert.match(await page.locator('[data-field="average-latency"]').innerText(), /2 次.*200 ms/s);
+    await page.locator('.metrics-summary').click();
+    assert.equal(await page.locator('.detail-grid').count(), 0);
 
     const state = await page.locator('codex-session-monitor').evaluate(node => {
       const root = node.shadowRoot.querySelector('.native-metrics');
@@ -57,7 +75,7 @@ const { chromium } = require('playwright-core');
         hostWidth: node.getBoundingClientRect().width,
       };
     });
-    assert.match(state.text, /TTFT/);
+    assert.match(state.text, /TTFT\s*300 ms\s*AVG\s*200 ms/);
     assert.match(state.text, /context/);
     assert.equal(state.speedSize, '', 'tok/s 不再使用动态缩小字号');
     assert.equal(state.tpsFontSize, '12px', 'tok/s 保持固定字号');
@@ -65,7 +83,12 @@ const { chromium } = require('playwright-core');
 
     const after = await page.locator('[data-composer-navigation-target="reasoning"]').boundingBox();
     assert.deepEqual(after, before, '原有模型选择按钮位置不应移动');
-    console.log('PASS: compact row keeps fixed tok/s size, restores TTFT/context, and preserves native control geometry');
+    await page.locator('[data-codex-composer-root]').evaluate(n => n.style.width = '372px');
+    await page.waitForFunction(() => document.querySelector('codex-session-monitor').shadowRoot.querySelector('.native-metrics').dataset.density === 'minimal');
+    const minimal = await page.locator('.metrics-summary').innerText();
+    assert.match(minimal, /tok\/s/);
+    assert.doesNotMatch(minimal, /TTFT|AVG|context/);
+    console.log('PASS: compact row keeps fixed tok/s size, shows latest/average first-output latency and context, and preserves native control geometry');
   } finally {
     await browser.close();
   }

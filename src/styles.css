@@ -123,12 +123,13 @@ h2 { margin-top: 7px; font-size: 18px; letter-spacing: -0.035em; }
 .native-metrics .status-dot--completed { background:#4981c0; }
 .native-metrics .status-dot--aborted { background:#c5574e; }
 .native-metrics .status-label, .native-metrics .metrics-item__label { display:none; }
-.native-metrics .metric-slot--ttft .metrics-item__label { display:inline; font:10px var(--mono); color:var(--muted); text-transform:uppercase; }
+.native-metrics .metric-slot--latency-latest .metrics-item__label, .native-metrics .metric-slot--latency-average .metrics-item__label { display:inline; font:10px var(--mono); color:var(--muted); text-transform:uppercase; }
 .metrics-item { display:inline-flex; flex:none; align-items:baseline; gap:5px; padding:0 7px; border-left:1px solid var(--line); white-space:nowrap; font:12px var(--mono); color:var(--muted-strong); }
 .metrics-item--tps { order:-1; border:0; padding-left:0; color:var(--text); font-weight:600; }
-.metric-slot--ttft { order:0; }
-.metric-slot--cost { order:1; }
-.metric-slot--context { order:2; }
+.metric-slot--latency-latest { order:0; }
+.metric-slot--latency-average { order:1; }
+.metric-slot--cost { order:2; }
+.metric-slot--context { order:3; }
 .native-metrics .metric-slot--context .metrics-item__label { display:inline; font:11px system-ui; }
 /* 响应式只隐藏完整指标，不缩小 tok/s 字体；剩余空间不足时由 density 逐级裁减。 */
 .native-metrics[data-density="cost-hidden"] .metric-slot--cost,
@@ -136,7 +137,8 @@ h2 { margin-top: 7px; font-size: 18px; letter-spacing: -0.035em; }
 .native-metrics[data-density="context-hidden"] .metric-slot--context,
 .native-metrics[data-density="minimal"] .metric-slot--cost,
 .native-metrics[data-density="minimal"] .metric-slot--context,
-.native-metrics[data-density="minimal"] .metric-slot--ttft { display:none; }
+.native-metrics[data-density="minimal"] .metric-slot--latency-latest,
+.native-metrics[data-density="minimal"] .metric-slot--latency-average { display:none; }
 .native-metrics[data-density="minimal"] .metrics-item--tps { padding-right:0; }
 .metrics-details { position:absolute; left:0; bottom:20px; z-index:20; display:none; width:min(420px, calc(100vw - 32px)); max-height:310px; overflow:auto; padding:10px; border:1px solid var(--line-strong); border-radius:14px; background:var(--panel-strong); box-shadow:var(--shadow); }
 .composer .metrics-mount, .composer .native-metrics { position:static; }
