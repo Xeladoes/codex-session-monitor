@@ -9,7 +9,7 @@
 
 ### 效果图
 
-![Codex Session Monitor 效果图](docs/assets/effect-preview.png)
+![Codex Session Monitor 效果图](docs/assets/effect-preview.jpg)
 
 ### 怎么装（直接项目地址发给你的agent）
 
@@ -45,7 +45,7 @@ bash runtime/install-user-integration.sh
 
 脚本会校验并复制外置监控文件，运行时不依赖源码目录。安装后完全退出一次正式版，再从应用菜单中原来的 **ChatGPT** 图标启动。打开一个本地 task，发送一条能产生连续文字回复的消息，检查权限按钮旁的 `tok/s` 与最近/平均首字延迟。不需要 sudo，不改官方 ASAR 或 CC Switch 配置。
 
-本机官方 deb 的桌面 ID 是 `chatgpt.desktop`，不是旧 `/opt/codex-desktop` 使用的 `codex-desktop.desktop`。用户级同名入口只对按桌面 ID 启动的方式生效。调试端口仅绑定回环地址，但本机其他进程仍可能控制窗口；仅在可信机器上启用。详见[实装与回退](docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md#d-交付与卸载)。
+官方 deb 安装的桌面 ID 为 `chatgpt.desktop`；其他发行方式可能使用 `codex-desktop.desktop`，安装前应核对实际桌面入口。用户级同名入口只对按该桌面 ID 启动的方式生效。调试端口仅绑定回环地址，但同机其他进程仍可能控制窗口；仅在可信机器上启用。详见[实装与回退](docs/03_CURRENT_IMPLEMENTATION_AND_UPDATE_GUIDE.md#d-交付与卸载)。
 
 ## 旧版 `app.asar` 整包替换方案（历史）
 
@@ -66,7 +66,7 @@ bash runtime/install-user-integration.sh
 当前方案的卸载不接触 Codex 安装目录，也不删除 Codex 用户数据：
 
 ```bash
-bash "${XDG_DATA_HOME:-$HOME/.local/share}/codex-session-monitor/uninstall-user-integration.sh"
+bash runtime/uninstall-user-integration.sh
 ```
 
-随后从原官方图标启动 Codex 即可。外置 agent 的运行状态只在 Codex 进程退出时结束；如需清理项目生成的隔离验证 profile，请先确认不再需要其中的测试证据，再手动删除 `staging/26.1212.42035-copy/profile/`。
+随后从原官方图标启动 Codex 即可。外置 agent 的运行状态只在 Codex 进程退出时结束；如需清理项目生成的隔离验证 profile，请先确认不再需要其中的测试证据，再手动删除 `$PROJECT_ROOT/staging/<版本>-copy/profile/`。

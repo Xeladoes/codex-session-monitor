@@ -4,8 +4,8 @@
 
 | SHA-256 对象 | 值 |
 |---|---|
-| `/usr/lib/chatgpt/resources/app.asar` 官方原版 | `3c732c6c3c06a99f621e86d8700c2c44062ab2cfb47a8d1f33bd16941cbdfe05` |
-| `dist/codex-session-monitor.js` | `4760667009f6022a6b6ac4514c09f0d1d74a2b8fc6ff3773d566cd0079786838` |
+| 官方安装目录中的 `resources/app.asar` 原版 | `<已核验的官方原版 SHA-256>` |
+| `dist/codex-session-monitor.js` | `<已核验 bundle SHA-256>` |
 | app.asar 持久修改 | `0 字节（当前方案不修改官方 ASAR）` |
 
 ## 当前适配边界
@@ -30,4 +30,4 @@
 - `runtime/verify-copy-business.mjs` / `runtime/verify-lifecycle.mjs`：真实业务探针与生命周期测试。
 - `src/task-store.js`、`src/host-bridge.js`、`src/placement.js`、`src/native-metrics.js`、`src/standalone_renderer.js`：事件、定位、统计与 UI。
 
-完整监控版只在本机生成和安装，不把官方客户端资源包、隔离 profile、真实日志、task ID、token、Cookie 或 provider 密钥随 Release 分发。
+完整监控版只在本机生成和安装，不把官方客户端资源包、隔离 profile、真实日志、task/thread 标识、token、Cookie 或 provider 密钥随 Release 分发。

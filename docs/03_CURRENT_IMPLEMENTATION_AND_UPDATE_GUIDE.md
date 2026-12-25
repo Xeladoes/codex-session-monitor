@@ -45,13 +45,9 @@
 - 项目版本：`v1.2.1` 候选（复制版验证，未正式安装）；
 - Codex Desktop：`26.1212.42035`；
 - 平台：Ubuntu 22.04，Linux x86-64；
-- 正式 `/usr/lib/chatgpt/resources/app.asar` SHA-256：
-  `3c732c6c3c06a99f621e86d8700c2c44062ab2cfb47a8d1f33bd16941cbdfe05`；
-- 复制版 `app.asar` SHA-256：同上；只读复制，未写回正式目录；
-- 复制版 `webview.asar` SHA-256：
-  `aaab86d3a0a19bd242dab60e2f7bb8ad132eeb3d2a9063550b96e084171747b1`；
-- 外置 bundle SHA-256：
-  `4760667009f6022a6b6ac4514c09f0d1d74a2b8fc6ff3773d566cd0079786838`；
+- 正式安装目录中的 `resources/app.asar` SHA-256：仅在本机验收记录中保留；
+- 复制版 `app.asar` SHA-256：应在本机与官方安装目录核对；只读复制，不写回正式目录；
+- 复制版 `webview.asar` 与外置 bundle SHA-256：仅保存在本机验收记录中；
 - 版本 adapter：`runtime/adapter-26.1212.42035.js`。
 
 这些 hash 只用于确认当前副本和正式文件边界，不代表其他 Codex 构建兼容。当前 v1.2.1 已在本机正式版安装，用户实际使用未发现问题。
@@ -313,17 +309,17 @@ printf 'bash %q\n' "$PWD/runtime/install-user-integration.sh"
 
 由用户执行交付命令，或在用户明确授权代装后执行。已构建的源码目录和已校验的 Release 解压目录都可直接安装。脚本不会启动或关闭 Codex；安装后由用户完全退出正式版一次，再从原图标启动。确认正式版功能后才把候选标为正式通过。GitHub 推送和 Release 发布另需用户要求。
 
-默认安装位置为 `~/.local/share/codex-session-monitor/`（若设置 `XDG_DATA_HOME`，使用该目录下的 `codex-session-monitor/`）。运行时和卸载脚本会复制过去，不依赖原仓库。`.integration-v1.json` 记录受管文件摘要，旧备份不会被接管。正式启动不调用 `prepare-copy-cc-switch.sh`。每次启动动态选择本机端口，避免与调试副本共用。默认日志目录为 `~/.local/state/codex-session-monitor/`。
+安装器将运行时文件复制到当前用户的数据目录，不依赖原仓库。`.integration-v1.json` 记录受管文件摘要，旧备份不会被接管。正式启动不调用 `prepare-copy-cc-switch.sh`。每次启动动态选择本机端口，避免与调试副本共用。日志保存在当前用户的状态目录中。
 
-1. 安装范围仅为当前用户。`~/.local/share/applications/chatgpt.desktop` 对应官方 deb 的 `/usr/share/applications/chatgpt.desktop`，不是另一套 `/opt/codex-desktop` 的 `codex-desktop.desktop`。不运行旧 `install-formal.sh`，不改 ASAR、正式 profile 或 CC Switch 配置，不需要 sudo。若已有同名自定义用户入口，先核实归属，不要覆盖。
-2. 安装后正常完全退出正式客户端一次，再从系统应用菜单点原图标；只关窗口可能仍有后台进程。不要直接运行 `/usr/bin/chatgpt` 或双击系统目录的 `.desktop` 文件，这两种方式绕过用户级入口。若收藏栏仍关联旧客户端，从应用菜单重新固定正确的图标。
+1. 安装范围仅为当前用户。用户级 `chatgpt.desktop` 对应官方 deb 的系统桌面入口；其他安装方式可能使用 `codex-desktop.desktop`。不运行旧 `install-formal.sh`，不改 ASAR、正式 profile 或 CC Switch 配置，不需要 sudo。若已有同名自定义用户入口，先核实归属，不要覆盖。
+2. 安装后正常完全退出正式客户端一次，再从系统应用菜单点原图标；只关窗口可能仍有后台进程。不要直接运行官方客户端可执行文件或双击系统目录的 `.desktop` 文件，这两种方式绕过用户级入口。若收藏栏仍关联旧客户端，从应用菜单重新固定正确的图标。
 3. 打开本地任务并接收连续文字，检查权限按钮右侧的监控条、最近/平均首字延迟和速度；切换任务后再切回，确认最近/平均首字延迟独立。安装成功不等于已订阅真实消息。CDP 仅绑定 `127.0.0.1`，但本机其他进程可能控制窗口，只在可信机器使用。
 4. 官方升级后若桌面 ID、启动路径及内部接口未变，用户级文件通常仍有效。插件自身更新后需重跑安装脚本再重启。若无显示，先核对入口、版本及两个 ASAR 的 SHA，再按 3.4 和 3.6 复查内部接口；不要用旧 ASAR 覆盖新版。
 
-回退：由用户执行下列命令，完全退出后从原图标重启。保留用户数据和旧版备份。
+回退：在项目根目录由用户执行下列命令，完全退出后从原图标重启。保留用户数据和旧版备份。
 
 ```bash
-bash "${XDG_DATA_HOME:-$HOME/.local/share}/codex-session-monitor/uninstall-user-integration.sh"
+bash runtime/uninstall-user-integration.sh
 ```
 
 ## 3.9 触发重新适配的变化
@@ -351,18 +347,16 @@ bash "${XDG_DATA_HOME:-$HOME/.local/share}/codex-session-monitor/uninstall-user-
 
 历史 v9 不是直接在正式进程上调试，而是按下面方式建立独立副本：
 
-1. 读取正式 `/usr/lib/chatgpt/resources/app.asar`，先校验版本和 SHA-256；当时版本为 `26.1111.71025`。
-2. 在项目内 `codex-monitor/copy-client/staging/<版本>-<原版 SHA 前缀>/` 保存候选 `app.patched-v9.asar`，不覆盖正式 `app.asar`。
-3. 复制 `/usr/lib/chatgpt/ChatGPT` 到 `runtime-v9/ChatGPT`；运行时资源目录从正式安装目录以只读符号链接复用，`resources/app.asar` 单独替换为候选包，`app.asar.unpacked` 复制到副本。
-4. 使用独立 `isolated-home-v9/` 作为 `HOME`，并把 Codex 配置放在 `isolated-home-v9/.codex/`；Chromium 用户数据另放在独立 `--user-data-dir`。正式账号目录不作为副本用户目录直接使用。
-5. 通过副本的日志目录和 renderer 调试工具观察启动、app-server、RPC 与 UI；失败时保留副本日志，不修改正式文件。
+1. 从官方安装目录读取 `resources/app.asar`，先校验版本和 SHA-256。
+2. 在项目内 `$PROJECT_ROOT/staging/<版本>-copy/` 保存候选包，不覆盖正式 `app.asar`。
+3. 从 `$CODEX_INSTALL_DIR` 复制客户端程序到隔离副本；运行时资源目录只读复用，候选 `resources/app.asar` 单独放入副本。
+4. 为副本设置独立的 `HOME`、`CODEX_HOME` 和 Chromium `--user-data-dir`。正式账号目录不作为副本用户目录直接使用。
+5. 通过副本运行日志和 renderer 调试工具观察启动、app-server、RPC 与 UI；失败时仅在本机保留副本日志，不修改正式文件。
 
 历史实现和证据位置：
 
-- 复制来源：[`codex-monitor/copy-client/stage_copy.py`](../../codex-monitor/copy-client/stage_copy.py)
-- 隔离运行时：[`codex-monitor/copy-client/prepare_runtime.py`](../../codex-monitor/copy-client/prepare_runtime.py)
-- 历史副本配置：`codex-monitor/copy-client/staging/26.1111.71025-b5d8ab465870/isolated-home-v3/.codex/config.toml`
-- 历史运行日志：`codex-monitor/copy-client/staging/26.1111.71025-b5d8ab465870/isolated-runtime-live*.log`
+- 复制来源与隔离运行时：旧版工具不属于当前仓库，历史文件路径不在此记录。
+- 历史副本配置与运行日志：保留在对应隔离副本中，不在项目文档中记录本机目录。
 
 ### 3.10.2 CC Switch 为什么不需要登录
 
@@ -371,13 +365,13 @@ bash "${XDG_DATA_HOME:-$HOME/.local/share}/codex-session-monitor/uninstall-user-
 ```toml
 model_provider = "custom"
 model = "<当前可用模型>"
-model_catalog_json = "/home/<用户>/.codex/cc-switch-model-catalog.json"
+model_catalog_json = "<本机模型目录清单路径>"
 
 [model_providers.custom]
 name = "custom"
 base_url = "http://127.0.0.1:15721/v1"
 wire_api = "responses"
-experimental_bearer_token = "PROXY_MANAGED"
+experimental_bearer_token = "<由本机代理管理的占位值>"
 requires_openai_auth = false
 ```
 
@@ -385,7 +379,7 @@ requires_openai_auth = false
 
 - `base_url` 指向 CC Switch 本机代理，不是远端 API 地址；
 - `requires_openai_auth = false` 表示 Codex 不应要求 OpenAI 登录；
-- `PROXY_MANAGED` 是本机代理管理的占位值，不是要提交到仓库的密钥；
+- `experimental_bearer_token` 应使用本机代理要求的占位值，不得提交真实密钥；
 - `cc-switch-model-catalog.json` 可以只读引用本机已有的模型目录，但不能把真实密钥、Cookie 或正式用户数据复制到 staging；
 - 启动复制版前应先检查 `127.0.0.1:15721` 代理确实可用，并使用一个最小请求确认 CC Switch 返回；请求日志不得打印密钥。
 
@@ -399,31 +393,36 @@ requires_openai_auth = false
 
 ### 3.10.3 启动与识别真实副本
 
-下面以 `26.1212.42035` 为例，在源码根目录执行。换官方版本时，先核对 `start-isolated.sh` 的 adapter 路径、`verify-copy-business.mjs` 的副本目录、版本和预期 SHA，以及安装、打包和测试中的版本引用。**只改端口不会改变探针校验的文件。**
+下面以当前适配版本为例，在源码根目录执行。换官方版本时，先核对 `start-isolated.sh` 的 adapter 路径、`verify-copy-business.mjs` 的副本目录、版本和预期 SHA，以及安装、打包和测试中的版本引用。**只改端口不会改变探针校验的文件。**
 
 **有副本先核对，不重复启动。** 检查两个摘要与正式安装一致；若目录不存在才复制。遇到同名但内容不同的目录，先查明来源，不覆盖、不混用。新建副本只复制程序文件，不复制正式用户目录。
 
 ```bash
-stage="$PWD/staging/26.1212.42035-copy"
+: "${CODEX_VERSION:?先设置客户端版本}"
+: "${CODEX_INSTALL_DIR:?先设置官方安装目录}"
+: "${CODEX_MONITOR_CDP_PORT:?先设置空闲端口}"
+: "${MODEL_CATALOG_JSON:?先设置本机模型目录清单路径}"
+: "${CC_SWITCH_BASE_URL:?先设置本机代理地址}"
+stage="staging/${CODEX_VERSION}-copy"
 profile="$stage/profile-cc-switch"
-port=19236  # 示例；已有副本使用其实际端口，新启动选空闲端口
+port="${CODEX_MONITOR_CDP_PORT:?先设置空闲端口}"
 if [ ! -e "$stage" ] && [ ! -L "$stage" ]; then
-  mkdir -p "$PWD/staging" && cp -a /usr/lib/chatgpt "$stage"
+  mkdir -p staging && cp -a "$CODEX_INSTALL_DIR" "$stage"
 fi
-sha256sum /usr/lib/chatgpt/resources/{app,webview}.asar "$stage"/resources/{app,webview}.asar
+sha256sum "$CODEX_INSTALL_DIR"/resources/{app,webview}.asar "$stage"/resources/{app,webview}.asar
 ss -Hlntp "sport = :$port"
 ```
 
 **仅在没有同 profile 运行进程、端口空闲且候选已构建时启动**。本机已配置 CC Switch，先检查代理和模型目录。若环境不同，先解决测试后端，不借用正式登录信息。启动脚本自动准备隔离 `HOME`、`CODEX_HOME`、`--user-data-dir` 和非敏感 provider 配置。需要指定模型时再设置 `CODEX_MONITOR_COPY_MODEL`。
 
 ```bash
-test -r "$HOME/.codex/cc-switch-model-catalog.json" &&
-curl --noproxy '*' --max-time 5 -fsS -o /dev/null http://127.0.0.1:15721/v1/models &&
+test -r "${MODEL_CATALOG_JSON:?先设置本机模型目录清单路径}" &&
+curl --noproxy '*' --max-time 5 -fsS -o /dev/null "${CC_SWITCH_BASE_URL:?先设置本机代理地址}/models" &&
 CODEX_MONITOR_COPY_STAGE="$stage" CODEX_MONITOR_COPY_PROFILE="$profile" \
 CODEX_MONITOR_CDP_PORT="$port" bash runtime/start-isolated.sh
 ```
 
-**连接前再核验**：在另一终端设置同样的 `stage`、`profile` 和 `port`，用 `ss -Hlntp "sport = :$port"` 找到监听 PID。确认只监听 `127.0.0.1`、`/proc/<PID>/exe` 指向 `$stage/ChatGPT`、命令行的 `--user-data-dir` 为 `$profile/user-data`，并核对 `/json/list` 中的副本 renderer。核对完再打开副本测试 task，等原生输入框就绪后执行：
+**连接前再核验**：在另一终端设置同样的 `stage`、`profile` 和 `port`，用 `ss -Hlntp "sport = :$port"` 找到监听 PID。确认只监听 `127.0.0.1`，且该 PID 对应的可执行文件是 `$stage/ChatGPT`、命令行的 `--user-data-dir` 是 `$profile/user-data`，再核对 CDP target 列表中的副本 renderer。核对完再打开副本测试 task，等原生输入框就绪后执行：
 
 ```bash
 CODEX_MONITOR_CDP_PORT="$port" node runtime/verify-copy-business.mjs

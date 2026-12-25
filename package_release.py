@@ -12,7 +12,7 @@ from monitor import BUNDLE, require_hash
 ROOT = Path(__file__).resolve().parent
 FILES = (
     'README.md',
-    'docs/assets/effect-preview.png',
+    'docs/assets/effect-preview.jpg',
     'THIRD_PARTY_NOTICES.md',
     'docs/ARCHITECTURE_AND_PITFALLS.md',
     'docs/01_RESEARCH_AND_DECISIONS.md',
